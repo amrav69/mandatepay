@@ -6,6 +6,7 @@ services:
     environment:
       - MANDATEPAY_SEED=${MANDATEPAY_SEED:-}
       - MANDATEPAY_API_KEY=${MANDATEPAY_API_KEY:-}
+      - MANDATEPAY_ENROLL_KEY=${MANDATEPAY_ENROLL_KEY:-}
       - MANDATEPAY_MAX_CAP=100000
       - RUST_LOG=info
     volumes:

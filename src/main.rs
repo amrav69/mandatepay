@@ -1,7 +1,10 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use mandatepay::{
-    app::{build_router, parse_max_cap, parse_prune_interval_secs},
+    app::{
+        build_router, enroll_key_is_distinct, parse_enroll_key, parse_max_cap, parse_origin,
+        parse_prune_interval_secs, parse_rp_id,
+    },
     auth::resolve_api_key,
     gateway::Gateway,
     mandates::{self, Authority},
@@ -37,6 +40,11 @@ async fn main() {
         }
     };
     let api_key = resolve_api_key();
+    let enroll_key = parse_enroll_key();
+    if !enroll_key_is_distinct(&api_key, &enroll_key) {
+        eprintln!("MANDATEPAY_ENROLL_KEY must differ from MANDATEPAY_API_KEY; refusing to start");
+        std::process::exit(1);
+    }
     let max_mandate_cap = parse_max_cap();
     tracing::info!(
         mandate_cap = max_mandate_cap,
@@ -62,7 +70,10 @@ async fn main() {
         db,
         gateway,
         api_key: api_key.clone(),
+        enroll_key,
         max_mandate_cap,
+        rp_id: parse_rp_id(),
+        origin: parse_origin(),
     });
 
     // PORT 3: hourly background prune (interval via MANDATEPAY_PRUNE_INTERVAL_SECS).

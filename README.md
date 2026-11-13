@@ -43,6 +43,7 @@ cargo run --bin eval
 - `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` — `rzp_test_...` from dashboard.razorpay.com → Settings → API Keys (test mode). Absent → mock gateway.
 - `MANDATEPAY_SEED` — base64 32 bytes, fixes authority key. Absent → ephemeral key per boot.
 - `ALLOWED_MERCHANTS` — comma list, default `merchant-001`.
+- `MANDATEPAY_ENROLL_KEY` — human-only passkey enrollment key for `GET /register` and `/v1/passkeys/*`. Set it in the **server's shell only**, never in `.env`: the agent binary loads `.env`, and an agent that holds this key could enroll a passkey and forge human approval. PowerShell: `$env:MANDATEPAY_ENROLL_KEY = "<long-random-value>"`. Unset → enrollment disabled. It must differ from `MANDATEPAY_API_KEY`; the server refuses to start otherwise.
 
 ## Repo layout
 
