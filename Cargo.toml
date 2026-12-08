@@ -2,8 +2,8 @@
 name = "mandatepay"
 version = "0.1.0"
 edition = "2024"
-# C5: floor for let-chains (stabilized 1.88) and locked deps (validator/darling/icu require 1.86-1.88).
-rust-version = "1.88"
+# C5: floor for let-chains (stabilized 1.88) and locked deps (rusqlite 0.41 / validator / darling / icu require 1.89).
+rust-version = "1.89"
 default-run = "mandatepay"
 license = "MIT"
 
@@ -15,7 +15,7 @@ ed25519-dalek = "3.0.0"
 getrandom = "0.4.3"
 hex = "0.4.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_jcs = "0.2.0"
 serde_json = "1.0.151"
