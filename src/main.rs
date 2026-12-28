@@ -1,7 +1,10 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use mandatepay::{
-    app::{build_router, parse_max_cap, parse_prune_interval_secs},
+    app::{
+        EnrollmentConfig, build_router_with_enrollment, enroll_key_is_distinct, parse_enroll_key,
+        parse_max_cap, parse_origin, parse_prune_interval_secs, parse_rp_id,
+    },
     auth::resolve_api_key,
     gateway::Gateway,
     mandates::{self, Authority},
@@ -10,6 +13,8 @@ use mandatepay::{
 
 #[tokio::main]
 async fn main() {
+    // The agent loads the same .env file. Accept enrollment only from the server environment.
+    let enroll_key = parse_enroll_key();
     // M37: malformed .env files were silently swallowed; surface parse errors.
     // A missing file is fine (fresh clone / Docker), a malformed one is not.
     if let Err(e) = dotenvy::dotenv() {
@@ -37,6 +42,13 @@ async fn main() {
         }
     };
     let api_key = resolve_api_key();
+    if enroll_key.is_empty() {
+        tracing::warn!("MANDATEPAY_ENROLL_KEY is not set; passkey registration is disabled");
+    }
+    if !enroll_key_is_distinct(&api_key, &enroll_key) {
+        eprintln!("MANDATEPAY_ENROLL_KEY must differ from MANDATEPAY_API_KEY; refusing to start");
+        std::process::exit(1);
+    }
     let max_mandate_cap = parse_max_cap();
     tracing::info!(
         mandate_cap = max_mandate_cap,
@@ -91,7 +103,14 @@ async fn main() {
         });
     }
 
-    let app = build_router(state);
+    let app = build_router_with_enrollment(
+        state,
+        EnrollmentConfig {
+            enroll_key,
+            rp_id: parse_rp_id(),
+            origin: parse_origin(),
+        },
+    );
 
     let host = std::env::var("BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let addr: SocketAddr = match format!("{host}:8080").parse() {

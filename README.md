@@ -44,6 +44,22 @@ cargo run --bin eval
 - `MANDATEPAY_SEED` — base64 32 bytes, fixes authority key. Absent → ephemeral key per boot.
 - `ALLOWED_MERCHANTS` — comma list, default `merchant-001`.
 
+### Register a passkey
+
+1. Generate a separate random enrollment key in a password manager. In a dedicated PowerShell 7 server window, run the following and paste it at the masked prompt.
+
+   ```powershell
+   $env:MANDATEPAY_ENROLL_KEY = Read-Host -MaskInput "Enrollment key"
+   try { cargo run --bin mandatepay } finally { Remove-Item Env:MANDATEPAY_ENROLL_KEY }
+   ```
+
+2. Open [the registration page](http://localhost:8080/register) in Chrome. Use `localhost` with the default `RP_ID=localhost` and `ORIGIN=http://localhost:8080`. For a deployed site, configure the hostname and exact HTTPS origin.
+3. Enter the enrollment key and your principal ID. Select **Register passkey** and confirm on your device. HTTP 201 means the server stored the public key.
+
+`GET /register` serves a public form. Both registration POSTs require the enrollment key in a header. An unset or blank key disables enrollment (403). A missing or wrong request key returns 401 when enabled. The server refuses to start if the enrollment and master keys match.
+
+Keep this key out of `.env` and agent processes. The server reads it before loading `.env`. Docker Compose can also interpolate values from `.env`, so supply the key only in the shell that starts the server.
+
 ## Repo layout
 
 ```
