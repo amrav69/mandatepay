@@ -1375,6 +1375,10 @@ async fn request_intent(
 }
 
 async fn notify_approval(token: &str, chat: &str, url: &str) -> bool {
+    send_notification("https://api.telegram.org", token, chat, url).await
+}
+
+async fn send_notification(base: &str, token: &str, chat: &str, url: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5))
@@ -1383,7 +1387,7 @@ async fn notify_approval(token: &str, chat: &str, url: &str) -> bool {
         return false;
     };
     client
-        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .post(format!("{base}/bot{token}/sendMessage"))
         .json(&json!({"chat_id":chat,"text":url}))
         .send()
         .await
@@ -1639,4 +1643,45 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
         .merge(enroll_protected)
         .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod telegram_tests {
+    use super::*;
+
+    async fn deliver(status: StatusCode) -> std::io::Result<bool> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let router = axum::Router::new().route(
+            "/botdummy/sendMessage",
+            post(move |Json(payload): Json<serde_json::Value>| async move {
+                let _ = tx.send(payload).await;
+                (status, Json(json!({"ok": status.is_success()})))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let link = "https://example.invalid/approve/int_demo";
+        let sent = send_notification(&base, "dummy", "123", link).await;
+        server.abort();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(json!({"chat_id":"123","text":link}))
+        );
+        Ok(sent)
+    }
+
+    #[tokio::test]
+    async fn sends_only_approval_link_to_configured_chat() -> std::io::Result<()> {
+        assert!(deliver(StatusCode::OK).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_rejected_and_rate_limited_requests() -> std::io::Result<()> {
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(!deliver(status).await?);
+        }
+        Ok(())
+    }
 }
