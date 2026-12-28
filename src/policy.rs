@@ -12,10 +12,7 @@ fn reject(reason: impl Into<String>) -> Decision {
     }
 }
 
-/// H11: side-effect-free validator shared by `evaluate` and the idempotency
-/// early-cache path, so the cache cannot drift from the policy. Covers every
-/// gate except the nonce claim (which has a DB side effect and stays in
-/// `evaluate`).
+/// Check policy without claiming the nonce. Only `evaluate` writes to the database.
 pub fn validate_stateless(
     authority: &Authority,
     mandate: &Mandate,
@@ -91,7 +88,7 @@ pub fn evaluate(
     allowed_merchants: &[String],
     db: &Db,
 ) -> Decision {
-    // H11: reuse the shared validator so evaluate and early-cache agree.
+    // Reject invalid mandates before claiming the nonce.
     if let Decision::Reject { reason } = validate_stateless(
         authority,
         mandate,

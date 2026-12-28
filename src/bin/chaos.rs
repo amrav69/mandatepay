@@ -22,7 +22,7 @@ fn agent_headers(agent_key: &str) -> reqwest::header::HeaderMap {
     h
 }
 
-/// C1: master -> per-agent key for chaos-agent.
+/// Master -> per-agent key for chaos-agent.
 /// Retries transport-level connection failures briefly (server still binding)
 /// but fails fast on HTTP auth errors, so real 401/403 regressions stay loud.
 async fn ensure_agent_key(
@@ -71,7 +71,7 @@ async fn ensure_agent_key(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // M37: surface malformed .env files instead of silently ignoring them.
+    // Surface malformed .env files instead of silently ignoring them.
     if let Err(e) = dotenvy::dotenv() {
         let msg = e.to_string();
         if !msg.contains("not found") && !msg.contains("No such") {

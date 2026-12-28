@@ -39,7 +39,7 @@ async fn approved_intent_checkout_allow() {
 
 #[tokio::test]
 async fn master_key_cannot_create_intent_or_checkout() {
-    // C1 regression: master/admin key authorizes /v1/agents* only.
+    // The master key cannot create intents or check out.
     let (app, master, db) = common::approval_app();
     let _agent_key = ensure_agent_key(&app, &master, "agent-master-probe").await;
     let resp = app
@@ -85,7 +85,7 @@ async fn master_key_cannot_create_intent_or_checkout() {
 
 #[tokio::test]
 async fn agent_key_for_wrong_agent_rejected() {
-    // C1 regression: key for agent A cannot mint/spend as agent B.
+    // Key for agent A cannot mint/spend as agent B.
     let (app, master, db) = common::approval_app();
     let key_a = ensure_agent_key(&app, &master, "agent-wrong-a").await;
     let _ = ensure_agent_key(&app, &master, "agent-wrong-b").await;
@@ -109,7 +109,7 @@ async fn agent_key_for_wrong_agent_rejected() {
 
 #[tokio::test]
 async fn oversized_caps_rejected_400_not_stored() {
-    // C3 regression: u64 values that would wrap on `as i64` must be 400,
+    // u64 values that would wrap on `as i64` must be 400,
     // never stored (stored DoS) and never 500.
     let (app, master) = test_app();
     let overflow = i64::MAX as u64 + 1;

@@ -53,7 +53,7 @@ fn extract_json(text: &str) -> Option<&str> {
     }
 }
 
-/// H10: the mandate cap is always the agreed proposal amount, never the wallet
+/// The mandate cap is always the agreed proposal amount, never the wallet
 /// budget. Isolated so the least-privilege rule is unit-testable.
 fn mandate_cap_for(proposal: &Proposal) -> u64 {
     proposal.amount_minor
@@ -70,7 +70,7 @@ fn fallback_proposal(budget: u64) -> Proposal {
     }
 }
 
-/// C1: exchange the master key for this agent's per-agent key (created once,
+/// Exchange the master key for this agent's per-agent key (created once,
 /// rotated on subsequent runs since plaintext is shown only at creation).
 async fn ensure_agent_key(
     http: &reqwest::Client,
@@ -163,7 +163,7 @@ async fn ask_llm(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // M37: surface malformed .env files instead of silently ignoring them.
+    // Surface malformed .env files instead of silently ignoring them.
     if let Err(e) = dotenvy::dotenv() {
         let msg = e.to_string();
         if !msg.contains("not found") && !msg.contains("No such") {
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn mandate_cap_is_proposal_not_budget() {
-        // H10 regression: cap must equal the proposal even when budget is larger.
+        // Cap must equal the proposal even when budget is larger.
         let p = Proposal {
             item: "x".into(),
             merchant_id: "merchant-001".into(),

@@ -15,7 +15,7 @@ use mandatepay::{
 async fn main() {
     // The agent loads the same .env file. Accept enrollment only from the server environment.
     let enroll_key = parse_enroll_key();
-    // M37: malformed .env files were silently swallowed; surface parse errors.
+    // Malformed .env files were silently swallowed; surface parse errors.
     // A missing file is fine (fresh clone / Docker), a malformed one is not.
     if let Err(e) = dotenvy::dotenv() {
         let msg = e.to_string();
@@ -55,7 +55,7 @@ async fn main() {
         rupees = max_mandate_cap as f64 / 100.0,
         "mandate cap"
     );
-    // PORT 3: prune expired nonces + stale velocity windows at startup.
+    // Prune expired nonces + stale velocity windows at startup.
     // Synchronous DELETEs; the DB mutex is released before any `.await` below.
     match db.prune_expired() {
         Ok((nonces, velocity)) => {
@@ -77,7 +77,7 @@ async fn main() {
         max_mandate_cap,
     });
 
-    // PORT 3: hourly background prune (interval via MANDATEPAY_PRUNE_INTERVAL_SECS).
+    // Hourly background prune (interval via MANDATEPAY_PRUNE_INTERVAL_SECS).
     // Each tick does a short synchronous prune then awaits the next tick;
     // the mutex is never held across `.await`.
     {

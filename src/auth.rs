@@ -12,7 +12,7 @@ pub fn resolve_api_key() -> String {
     getrandom::fill(&mut raw).expect("os randomness unavailable");
     let k = B64.encode(raw);
     let hash = hex::encode(Sha256::digest(k.as_bytes()));
-    // C4: ephemeral keys were previously unrecoverable (only the hash was logged),
+    // Ephemeral keys were previously unrecoverable (only the hash was logged),
     // locking the operator out of all write endpoints with no recourse but restart.
     // Print the plaintext once to stderr and persist it to .ephemeral_key so a
     // fresh-boot operator can actually use it.
@@ -37,7 +37,7 @@ pub fn verify_api_key(provided: &str, expected: &str) -> bool {
     if provided.is_empty() || expected.is_empty() {
         return false;
     }
-    // M8: length-constant comparison — hash both to fixed 32B before ct_eq so
+    // Length-constant comparison — hash both to fixed 32B before ct_eq so
     // `subtle::ConstantTimeEq` on slices (which short-circuits on length mismatch)
     // does not leak the expected key length.
     let p_hash = Sha256::digest(provided.as_bytes());
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn resolve_returns_configured_key_trimmed() {
-        // C4: configured key path must return the exact value (no ephemeral generation).
+        // Configured key path must return the exact value (no ephemeral generation).
         let prev = std::env::var("MANDATEPAY_API_KEY").ok();
         unsafe { std::env::set_var("MANDATEPAY_API_KEY", "  test-master-key  ") };
         assert_eq!(resolve_api_key(), "test-master-key");
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn verify_different_lengths_rejected_length_constant() {
-        // Regression for M8: verify must not leak length via early return.
+        // Verify must not leak length via early return.
         // Hash-before-compare ensures fixed-length ct_eq, so different lengths still
         // correctly return false without leaking.
         assert!(!verify_api_key("short", "very-long-secret-key-value"));

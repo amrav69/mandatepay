@@ -36,7 +36,7 @@ pub fn fixture_router(state: Arc<AppState>) -> axum::Router {
 
 pub fn approval_app() -> (axum::Router, String, Db) {
     // Returns (router, master_key). Per-agent keys must be minted via
-    // ensure_agent_key() below; master does NOT authorize mandates/checkout (C1).
+    // ensure_agent_key() below; master does NOT authorize mandates/checkout.
     let api_key = random_test_key();
     let authority = Authority::from_seed([7u8; 32]);
     let db = Db::open(":memory:").expect("in-memory db");
@@ -52,7 +52,7 @@ pub fn approval_app() -> (axum::Router, String, Db) {
     (fixture_router(state), api_key, db)
 }
 
-/// C1 helper: create `agent_id` via master-key POST /v1/agents and return its
+/// Create `agent_id` via master-key POST /v1/agents and return its
 /// per-agent key (shown once). If the agent already exists, rotates to obtain
 /// a fresh usable key.
 pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) -> String {
