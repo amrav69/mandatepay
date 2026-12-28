@@ -90,5 +90,5 @@ jobs:
           if [ "$HEALTHY" != "1" ]; then echo "server never became healthy"; exit 1; fi
           MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/eval"
           MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/chaos"
-          curl -sf http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
+          curl -sf -H "X-API-Key: $CI_API_KEY" http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
 

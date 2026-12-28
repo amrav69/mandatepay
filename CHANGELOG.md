@@ -31,7 +31,7 @@ v0.2 moves the pen to the human:
 - `TESTING.md` coverage requirements
 - CI: fmt, clippy -D warnings, tests, tarpaulin (60%), cargo-audit, live attack suite
 
-Note: the v0.1.0 and v0.1.2 release notes say "9-gate policy engine"; the policy actually has 13 gates (listed below).
+The policy uses a 13-gate engine (listed below).
 
 ## [0.1.0] - 2026-08-28
 
