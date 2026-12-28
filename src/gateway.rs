@@ -34,7 +34,7 @@ struct RazorpayOrderResponse {
     created_at: u64,
 }
 
-/// Failure-injection modes for tests (PORT 4a).
+/// Failure-injection modes for tests.
 /// Never constructed in production; only via [`Gateway::failing_for_tests`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureMode {

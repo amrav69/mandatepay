@@ -505,7 +505,7 @@ fn velocity_concurrent_check_refund_storm_never_exceeds_limit() {
 
 #[test]
 fn velocity_refund_targets_charged_window_not_current_window() {
-    // PORT 2b: charge in window A, roll to window B, refund A's start. Only
+    // Charge in window A, roll to window B, refund A's start. Only
     // A's count must drop; B stays untouched. Recomputing refund from the
     // current time would hit B (or nothing) and leave A at 2.
     let db = Db::open(":memory:").unwrap();
