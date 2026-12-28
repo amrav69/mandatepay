@@ -15,8 +15,8 @@ async fn checkout_without_valid_key_returns_401_or_403() {
     let _agent_key = ensure_agent_key(&app, &master, "h8-agent").await;
     let other_key = ensure_agent_key(&app, &master, "h8-other").await;
     let intent = common::passkey::approve(&db, "h8-agent", 5000);
-    let id = intent.intent_id;
-    let payload = json!({"intent_id": id, "amount_minor": 100});
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 100);
 
     // No key.
     let resp = app
@@ -110,7 +110,7 @@ async fn chain_verify_true_after_writes() {
                     .header("x-api-key", &agent_key)
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"intent_id":intent.intent_id,"amount_minor":100}).to_string(),
+                        common::passkey::checkout(&intent, 100).to_string(),
                     ))
                     .unwrap(),
             )
@@ -322,14 +322,14 @@ async fn public_decisions_redact_nonce_master_sees_full() {
                 .header("x-api-key", &agent_key)
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"intent_id":intent.intent_id,"amount_minor":100}).to_string(),
+                    common::passkey::checkout(&intent, 100).to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let full_nonce = intent.nonce;
+    let full_nonce = format!("cart_nonce_{}", intent.nonce);
     assert!(full_nonce.len() > 8);
 
     let get_list = |key: Option<String>| {
@@ -496,7 +496,7 @@ async fn forged_merchant_does_not_leak_allowlist() {
     let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "oracle-agent").await;
     let intent = common::passkey::approve(&db, "oracle-agent", 50000);
-    let id = intent.intent_id;
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -505,10 +505,11 @@ async fn forged_merchant_does_not_leak_allowlist() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({
-                        "intent_id": id,"merchant_id":"merchant-999",
-                        "amount_minor": 10000
-                    })
+                    {
+                        let mut c = common::passkey::cart(&id, 10000, "forged");
+                        c.merchant_id = "merchant-999".into();
+                        common::passkey::signed(&id, &c)
+                    }
                     .to_string(),
                 ))
                 .unwrap(),
@@ -526,15 +527,12 @@ async fn forged_merchant_does_not_leak_allowlist() {
 }
 
 #[tokio::test]
-async fn retry_same_nonce_returns_cached_order_not_replay_error() {
+async fn retry_same_nonce_rejected_and_original_order_preserved() {
     let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "retry-agent").await;
     let intent = common::passkey::approve(&db, "retry-agent", 50000);
-    let id = intent.intent_id;
-    let payload = json!({
-        "intent_id": id,
-        "amount_minor": 10000
-    });
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 10000);
     let resp = app
         .clone()
         .oneshot(
@@ -576,13 +574,17 @@ async fn retry_same_nonce_returns_cached_order_not_replay_error() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["decision"], "ALLOW");
-    assert_eq!(body["order_id"].as_str().unwrap(), order_id);
+    assert_eq!(body["decision"], "REJECT");
+    assert!(body["order_id"].is_null());
     assert!(
         body["reason"]
             .as_str()
             .unwrap()
-            .contains("idempotent replay")
+            .contains("nonce already consumed")
+    );
+    assert_eq!(
+        db.get_cached_order(&format!("c_{}", id.nonce)).unwrap(),
+        Some(order_id)
     );
 }
 
@@ -606,7 +608,7 @@ async fn agent_cap_below_mandate_cap_rejects_checkout() {
     // C1: PATCH is master-gated; mandates/checkout need the per-agent key.
     let agent_key = ensure_agent_key(&app, &master, agent_id).await;
     let intent = common::passkey::approve(&db, agent_id, 5000);
-    let id = intent.intent_id;
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -614,13 +616,7 @@ async fn agent_cap_below_mandate_cap_rejects_checkout() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "intent_id": id,
-                        "amount_minor": 500
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 500).to_string()))
                 .unwrap(),
         )
         .await
@@ -671,7 +667,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
 
     // First mandate + checkout should be ALLOW (consumes 1 velocity token)
     let intent = common::passkey::approve(&db, agent_id, 50000);
-    let id1 = intent.intent_id;
+    let id1 = intent;
 
     let resp = app
         .clone()
@@ -682,7 +678,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "intent_id": id1, "amount_minor": 1000 }).to_string(),
+                    common::passkey::checkout(&id1, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -699,7 +695,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
 
     // Second mandate (different nonce) should be REJECT for velocity, not for replay
     let intent = common::passkey::approve(&db, agent_id, 50000);
-    let id2 = intent.intent_id;
+    let id2 = intent;
 
     let resp = app
         .clone()
@@ -710,7 +706,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "intent_id": id2, "amount_minor": 1000 }).to_string(),
+                    common::passkey::checkout(&id2, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -744,7 +740,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "intent_id": id2, "amount_minor": 1000 }).to_string(),
+                    common::passkey::checkout(&id2, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -777,7 +773,7 @@ async fn idempotency_cache_amount_mismatch_not_returned() {
     let agent_key = ensure_agent_key(&app, &master, "idempotent-amount-test").await;
 
     let intent = common::passkey::approve(&db, "idempotent-amount-test", 50000);
-    let id = intent.intent_id;
+    let id = intent;
 
     // First checkout with amount 1000 should be ALLOW and cache order with amount 1000
     let resp = app
@@ -788,9 +784,7 @@ async fn idempotency_cache_amount_mismatch_not_returned() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({ "intent_id": id, "amount_minor": 1000 }).to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 1000).to_string()))
                 .unwrap(),
         )
         .await
@@ -816,9 +810,7 @@ async fn idempotency_cache_amount_mismatch_not_returned() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({ "intent_id": id, "amount_minor": 2000 }).to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 2000).to_string()))
                 .unwrap(),
         )
         .await

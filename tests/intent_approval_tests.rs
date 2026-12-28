@@ -40,7 +40,7 @@ async fn setup() -> (Router, Db, String, String) {
             enroll_key: String::new(),
         },
     );
-    let agent = common::ensure_agent_key(&app, &master, "buyer").await;
+    let agent = common::ensure_key_with_pubkey(&app, &master, "buyer", &terms().agent_pubkey).await;
     db.insert_passkey(&PasskeyPrincipal{principal_id:"human".into(),credential_id:"Y3JlZA".into(),public_key_spki:hex::decode("3059301306072a8648ce3d020106082a8648ce3d03010703420004c51e781b50299bb86bb8e0046b2ead8c31ab52ae88f1b15ca3bba24207a4c6d9e192bb3eaa0153fc55d7652ea7473fa38f2ea29965abf7cf779d312a7b1ff93a").unwrap(),rp_id:"localhost".into(),origin:"http://localhost:8080".into()}).unwrap();
     (app, db, agent, master)
 }
@@ -205,7 +205,7 @@ async fn checkout_from_creation_through_passkey_approval_and_retry() {
     .await;
     assert_eq!(code, 201);
     let id = created["intent_id"].as_str().unwrap();
-    let body = json!({"intent_id":id,"amount_minor":100});
+    let body = common::passkey::checkout(&db.get_intent(id, unix_now()).unwrap().intent, 100);
     assert_eq!(
         call(&app, "/v1/checkout", &key, Some(body.clone())).await.0,
         400
@@ -234,7 +234,8 @@ async fn checkout_from_creation_through_passkey_approval_and_retry() {
     assert_eq!(first["decision"], "ALLOW");
     assert!(first["order_id"].is_string());
     let (_, again) = call(&app, "/v1/checkout", &key, Some(body)).await;
-    assert_eq!(first["order_id"], again["order_id"]);
+    assert_eq!(again["decision"], "REJECT");
+    assert!(again["order_id"].is_null());
 }
 
 #[tokio::test]
@@ -246,7 +247,7 @@ async fn rejected_intent_cannot_reach_gateway() {
             &app,
             "/v1/checkout",
             &key,
-            Some(json!({"intent_id":"int_test","amount_minor":100}))
+            Some(common::passkey::checkout(&terms(), 100))
         )
         .await
         .0,
@@ -267,7 +268,7 @@ async fn approved_but_expired_intent_is_rejected() {
     let row = db.get_intent("old", now).unwrap();
     use base64::Engine as _;
     let proof = mandate_core::PrincipalApproval {
-        principal_id: i.principal_id,
+        principal_id: i.principal_id.clone(),
         signature: base64::engine::general_purpose::STANDARD
             .encode(common::passkey::assertion(&row.hash).to_string()),
     };
@@ -277,7 +278,7 @@ async fn approved_but_expired_intent_is_rejected() {
             &app,
             "/v1/checkout",
             &key,
-            Some(json!({"intent_id":"old","amount_minor":100}))
+            Some(common::passkey::checkout(&i, 100))
         )
         .await
         .0,
@@ -302,7 +303,7 @@ async fn cached_checkout_reverifies_proof_and_rejects_missing_or_swapped_asserti
     let key = common::ensure_agent_key(&app, &master, "buyer").await;
     let first = common::passkey::approve(&db, "buyer", 1000);
     let other = common::passkey::approve(&db, "buyer", 1000);
-    let body = json!({"intent_id":first.intent_id,"amount_minor":100});
+    let body = common::passkey::checkout(&first, 100);
     assert_eq!(
         call(&app, "/v1/checkout", &key, Some(body.clone())).await.1["decision"],
         "ALLOW"

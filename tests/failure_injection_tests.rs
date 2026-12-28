@@ -12,7 +12,7 @@ use mandatepay::{
     mandates::Authority,
     store::Db,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use tower::util::ServiceExt;
 
@@ -33,7 +33,7 @@ fn failing_app(mode: FailureMode) -> (axum::Router, Arc<AppState>, String) {
     (common::fixture_router(state.clone()), state, api_key)
 }
 
-async fn checkout_once(app: &axum::Router, agent_key: &str, id: &str) -> Value {
+async fn checkout_once(app: &axum::Router, agent_key: &str, payload: Value) -> Value {
     let resp = app
         .clone()
         .oneshot(
@@ -42,13 +42,7 @@ async fn checkout_once(app: &axum::Router, agent_key: &str, id: &str) -> Value {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", agent_key)
-                .body(Body::from(
-                    json!({
-                        "intent_id":id,
-                        "amount_minor": 1000
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(payload.to_string()))
                 .unwrap(),
         )
         .await
@@ -67,9 +61,10 @@ async fn gateway_failure_mode_leaves_no_trace(mode: FailureMode, agent: &str) {
     let agent_key = ensure_agent_key(&app, &master, agent).await;
     assert_eq!(state.db.velocity_count(agent).unwrap(), 0);
     let intent = common::passkey::approve(&state.db, agent, 50000);
-    let mandate_id = intent.intent_id;
-    let nonce = intent.nonce;
-    let body = checkout_once(&app, &agent_key, &mandate_id).await;
+    let mandate_id = format!("c_{}", intent.nonce);
+    let nonce = format!("cart_nonce_{}", intent.nonce);
+    let original = common::passkey::checkout(&intent, 50000);
+    let body = checkout_once(&app, &agent_key, original.clone()).await;
     assert_eq!(body["decision"], "REJECT");
     assert!(
         body["reason"].as_str().unwrap().contains("gateway"),
@@ -78,25 +73,34 @@ async fn gateway_failure_mode_leaves_no_trace(mode: FailureMode, agent: &str) {
     );
     assert!(body["order_id"].is_null());
 
-    assert!(state.db.get_order_status(&mandate_id).unwrap().is_none());
+    assert_eq!(
+        state.db.get_order_status(&mandate_id).unwrap().unwrap().1,
+        "failed"
+    );
     assert!(state.db.get_cached_order(&mandate_id).unwrap().is_none());
-    assert!(state.db.try_claim_nonce(&nonce).unwrap());
-    state.db.rollback_nonce(&nonce).unwrap();
+    assert!(!state.db.try_claim_nonce(&nonce).unwrap());
     assert_eq!(state.db.velocity_count(agent).unwrap(), 0);
     let stats = state.db.stats().unwrap();
     assert_eq!(stats.total, 1); // Only checkout writes a decision now.
     assert_eq!(stats.reject, 1);
     assert!(state.db.verify_chain().unwrap());
 
-    let retry = checkout_once(&app, &agent_key, &mandate_id).await;
+    let replay = checkout_once(&app, &agent_key, original).await;
+    assert_eq!(replay["decision"], "REJECT");
+    assert!(replay["reason"].as_str().unwrap().contains("nonce"));
+    let fresh = common::passkey::cart(&intent, 50000, "retry");
+    let retry = checkout_once(&app, &agent_key, common::passkey::signed(&intent, &fresh)).await;
     assert_eq!(retry["decision"], "REJECT");
     assert!(
         retry["reason"].as_str().unwrap().contains("gateway"),
-        "retry must re-attempt gateway, not block on nonce: {}",
+        "fresh cart must reach gateway after budget release: {}",
         retry["reason"]
     );
     assert!(retry["order_id"].is_null());
-    assert!(state.db.get_order_status(&mandate_id).unwrap().is_none());
+    assert_eq!(
+        state.db.get_order_status(&mandate_id).unwrap().unwrap().1,
+        "failed"
+    );
     assert_eq!(state.db.velocity_count(agent).unwrap(), 0);
 }
 

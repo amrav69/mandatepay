@@ -13,14 +13,12 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mandate_core::{RegistrationInput, verify_registration};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use validator::Validate;
 
 use crate::{
     auth::{extract_api_key, verify_api_key},
     error::AppError,
     gateway::Gateway,
     mandates::{self, Authority, Mandate},
-    policy::{self, Decision},
     store::Db,
 };
 
@@ -55,16 +53,15 @@ pub struct EnrollmentConfig {
 }
 
 /// Only a stored human approval can authorize checkout.
-#[derive(Deserialize, Validate)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckoutRequest {
     /// Server-generated intent identifier.
     pub intent_id: String,
-    /// Signed merchant choice. Optional for a single merchant.
-    pub merchant_id: Option<String>,
-    /// Amount in paise.
-    #[validate(range(min = 1, message = "amount_minor must be positive"))]
-    pub amount_minor: u64,
+    /// Exact contents and price, bound to the approved intent hash.
+    pub cart: mandate_core::CartMandate,
+    /// Base64 Ed25519 signature over mandate-core cart bytes.
+    pub cart_signature: String,
 }
 
 #[derive(Serialize)]
@@ -202,15 +199,16 @@ fn mandate_payload_json(mandate: &Mandate) -> Result<String, AppError> {
         .map_err(|e| AppError::Internal(format!("mandate serialization failed: {e}")))
 }
 
-/// Reverify the stored assertion before any order or cache lookup.
-fn approved_mandate(
-    state: &AppState,
-    config: &EnrollmentConfig,
-    headers: &axum::http::HeaderMap,
-    req: &CheckoutRequest,
-) -> Result<Mandate, AppError> {
-    use mandate_core::{ApprovalVerifier, PasskeyAssertion, PrincipalApproval};
-    let owner = intent_owner(state, headers)?;
+/// Verify the approved intent and signed cart, reserve funds, then call the gateway.
+pub async fn checkout(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
+    Json(req): Json<CheckoutRequest>,
+) -> Result<Json<DecisionResponse>, AppError> {
+    use mandate_core::{PasskeyAssertion, PrincipalApproval};
+    let owner = intent_owner(&state, &headers)?;
+    let api_key = extract_api_key(&headers).ok_or_else(rejected_approval)?;
     let now = mandates::unix_now();
     let row = state
         .db
@@ -220,12 +218,13 @@ fn approved_mandate(
     if row.status != "approved" {
         return Err(rejected_approval());
     }
-    let i = row.intent;
+    let i = &row.intent;
     if i.expires_at <= now
         || i.issued_at > now
         || i.version != mandate_core::VERSION
         || i.currency != mandate_core::CURRENCY
         || i.per_order_cap_minor > i.total_budget_minor
+        || i.expires_at.saturating_sub(i.issued_at) > crate::store::MAX_MANDATE_TTL_SECS
         || i.per_order_cap_minor > state.max_mandate_cap
     {
         return Err(rejected_approval());
@@ -247,264 +246,79 @@ fn approved_mandate(
             p.principal_id == i.principal_id && p.origin == config.origin && p.rp_id == config.rp_id
         })
         .ok_or_else(rejected_approval)?;
-    principal
-        .verify(&row.hash, &approval)
-        .map_err(|_| rejected_approval())?;
-    let merchant = match (&req.merchant_id, i.merchants.as_slice()) {
-        (None, [only]) => only,
-        (Some(m), allowed) if allowed.contains(m) => m,
-        _ => return Err(rejected_approval()),
-    };
-    // One nonce across merchant choices. Cache entries must never cross merchants.
-    let mandate_id = if i.merchants.len() == 1 {
-        i.intent_id
-    } else {
-        format!("{}:{}", i.intent_id, merchant)
-    };
-    Ok(Mandate {
-        version: 1,
-        mandate_id,
+    let cart = &req.cart;
+    if i.total_budget_minor > i64::MAX as u64
+        || cart.cart_id.is_empty()
+        || cart.cart_id.len() > 40
+        || !cart
+            .cart_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || cart.nonce.trim().is_empty()
+        || cart.nonce.trim() != cart.nonce
+        || cart.created_at < i.issued_at
+        || cart.created_at > now
+        || cart
+            .items
+            .iter()
+            .any(|item| item.sku.trim().is_empty() || item.name.trim().is_empty())
+        || !valid_signing_key(&i.agent_pubkey)
+    {
+        return Err(rejected_approval());
+    }
+    let mandate = Mandate {
+        version: cart.version,
+        mandate_id: cart.cart_id.clone(),
         agent_id: owner,
-        merchant_id: merchant.clone(),
+        merchant_id: cart.merchant_id.clone(),
         action: "create_order".into(),
-        currency: i.currency,
+        currency: i.currency.clone(),
         max_amount_minor: i.per_order_cap_minor,
         issued_at: i.issued_at,
         expires_at: i.expires_at,
-        nonce: i.nonce,
-    })
-}
-
-/// Spend an approved intent once, with idempotent retries.
-pub async fn checkout(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Extension(config): Extension<Arc<EnrollmentConfig>>,
-    Json(req): Json<CheckoutRequest>,
-) -> Result<Json<DecisionResponse>, AppError> {
-    req.validate()
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
-    let mandate = approved_mandate(&state, &config, &headers, &req)?;
-    if req.amount_minor > i64::MAX as u64 {
-        return Err(AppError::BadRequest("amount exceeds maximum".into()));
-    }
-    if mandate.max_amount_minor > i64::MAX as u64 {
-        return Err(AppError::BadRequest("amount exceeds maximum".into()));
-    }
-    let agent_id = mandate.agent_id.trim();
-    if agent_id.is_empty() {
-        return Err(AppError::BadRequest(
-            "agent_id and merchant_id are required".into(),
-        ));
-    }
-
-    let agent_policy = state
-        .db
-        .get_agent_policy(agent_id)?
-        .ok_or_else(rejected_approval)?;
-    if mandate.max_amount_minor > agent_policy.max_cap || req.amount_minor > agent_policy.max_cap {
-        // Generic: exact per-agent caps stay server-side (no policy oracle).
-        let reason = "amount exceeds agent policy".to_string();
-        state.db.record_decision(
-            "/v1/checkout",
-            "REJECT",
-            &reason,
-            &mandate_payload_json(&mandate)?,
-        )?;
-        return Ok(Json(DecisionResponse {
-            decision: "REJECT".into(),
-            reason,
-            order_id: None,
-            gateway: state.gateway.label().into(),
-        }));
-    }
-
-    let allowed_merchants = agent_policy.allowed_merchants;
-
-    // H11: idempotency early-cache reuses the shared stateless validator (no nonce
-    // side effect) plus agent-cap and amount==cached checks. A forged request
-    // cannot hit a stale ALLOW cache because validate_terms covers
-    // expiry/scope/allowlist/amount.
-    if let Ok(Some((cached_id, cached_amount))) =
-        state.db.get_cached_order_with_amount(&mandate.mandate_id)
-    {
-        let stateless_ok = matches!(
-            policy::validate_terms(&mandate, req.amount_minor, &allowed_merchants),
-            Decision::Allow { .. }
-        );
-        let cap_ok = req.amount_minor <= agent_policy.max_cap
-            && mandate.max_amount_minor <= agent_policy.max_cap;
-        // Amount must match the cached order, otherwise fall through to nonce replay.
-        if stateless_ok && cap_ok && req.amount_minor == cached_amount {
-            return Ok(Json(DecisionResponse {
-                decision: "ALLOW".into(),
-                reason: "idempotent replay: cached order returned".into(),
-                order_id: Some(cached_id),
-                gateway: state.gateway.label().into(),
-            }));
-        }
-    }
-
-    let mut decision = match policy::validate_terms(&mandate, req.amount_minor, &allowed_merchants)
-    {
-        Decision::Allow { .. } => policy::claim(&mandate, &state.db),
-        rejected => rejected,
+        nonce: cart.nonce.clone(),
     };
-
-    // Velocity: if policy Allow but velocity exceeded, override to Reject.
-    // Nonce was already claimed by policy::claim -> rollback so the mandate remains retryable
-    // after the velocity window. This is intentional: velocity is a rate limit, not a mandate
-    // validity verdict. Without rollback, a velocity-rejected mandate could never be retried
-    // even after the window cleared, which would be surprising. Documented behavior: velocity
-    // rejections are retryable; gateway failures also rollback for same reason.
-    // Keep the exact window charged so later refunds (gateway/duplicate) hit
-    // that row even if the clock rolled to a new window in between.
-    let mut velocity_window: Option<u64> = None;
-    if matches!(decision, Decision::Allow { .. }) {
-        let outcome = state.db.check_velocity(agent_id)?;
-        velocity_window = Some(outcome.window_start);
-        if !outcome.allowed {
-            if let Err(e) = state.db.rollback_nonce(&mandate.nonce) {
-                tracing::error!(error = %e, nonce = %mandate.nonce, "failed to roll back nonce after velocity rejection");
+    let rejection = state.db.reserve_cart(
+        &row,
+        &api_key,
+        &principal,
+        &approval,
+        cart,
+        &req.cart_signature,
+    )?;
+    // No database lock or open transaction crosses this await.
+    let (reason, order_id) = if let Some(reason) = rejection {
+        (reason, None)
+    } else {
+        match state.gateway.create_order(&mandate, cart.total_minor).await {
+            Ok(order)
+                if !order.id.is_empty()
+                    && order.amount == cart.total_minor
+                    && order.currency == cart.currency =>
+            {
+                state.db.finalize_reserved_order(&cart.cart_id, &order.id)?;
+                ("cart checks passed and order created", Some(order.id))
             }
-            decision = Decision::Reject {
-                reason: format!("velocity limit exceeded for agent {}", agent_id),
-            };
-        }
-    }
-
-    let (mut label, mut reason) = match &decision {
-        Decision::Allow { reason } => ("ALLOW", reason.clone()),
-        Decision::Reject { reason } => ("REJECT", reason.clone()),
-    };
-
-    let mut order_id = None;
-    if matches!(decision, Decision::Allow { .. }) {
-        // Second cache check: another concurrent Allow may have just completed and cached.
-        // Re-validate stateless gates + caps (policy may have changed between evaluate
-        // and here) and require amount match.
-        let second_cached = state
-            .db
-            .get_cached_order_with_amount(&mandate.mandate_id)
-            .ok()
-            .flatten();
-        if let Some((cached_id, cached_amount)) = second_cached
-            && req.amount_minor == cached_amount
-            && matches!(
-                policy::validate_terms(&mandate, req.amount_minor, &allowed_merchants),
-                Decision::Allow { .. }
-            )
-            && req.amount_minor <= agent_policy.max_cap
-            && mandate.max_amount_minor <= agent_policy.max_cap
-        {
-            order_id = Some(cached_id);
-            reason = format!("{reason} (idempotent replay: cached order returned)");
-        }
-        if order_id.is_none() {
-            // C4: atomic PENDING reservation *before* gateway call.
-            // INSERT OR IGNORE with PRIMARY KEY on mandate_id guarantees only one concurrent
-            // writer wins the reservation; losers see `false` and must not call gateway.
-            let reserved = state
-                .db
-                .try_reserve_order(&mandate.mandate_id, req.amount_minor)?;
-            if !reserved {
-                // Lost reservation: someone else owns this mandate_id. If they already completed,
-                // return their cached order as idempotent replay (only if amount matches);
-                // otherwise we're racing a pending order still being created -> reject as duplicate.
-                if let Ok(Some((cached_id, cached_amount))) =
-                    state.db.get_cached_order_with_amount(&mandate.mandate_id)
-                {
-                    let still_valid = matches!(
-                        policy::validate_terms(&mandate, req.amount_minor, &allowed_merchants),
-                        Decision::Allow { .. }
-                    ) && req.amount_minor <= agent_policy.max_cap
-                        && mandate.max_amount_minor <= agent_policy.max_cap;
-                    if req.amount_minor == cached_amount && still_valid {
-                        order_id = Some(cached_id);
-                        reason = format!("{reason} (idempotent replay: cached order returned)");
-                    } else {
-                        if let Err(e) = state.db.rollback_nonce(&mandate.nonce) {
-                            tracing::error!(error = %e, nonce = %mandate.nonce, "failed to roll back nonce after duplicate in-flight amount mismatch");
-                        }
-                        // Velocity was charged before the reservation race;
-                        // no order was placed, so refund the exact window charged.
-                        if let Some(window_start) = velocity_window
-                            && let Err(e) = state.db.refund_velocity(agent_id, window_start)
-                        {
-                            tracing::error!(error = %e, "failed to refund velocity after duplicate in-flight amount mismatch");
-                        }
-                        label = "REJECT";
-                        reason = "duplicate mandate_id: order already in flight (amount or policy mismatch)"
-                            .into();
-                    }
-                } else {
-                    // Pending but not yet completed: treat as duplicate. Nonce was already
-                    // claimed for the winner, this loser already consumed a nonce claim in
-                    // policy::claim (Allow) but lost the pending race -> rollback so it remains clear
-                    // that the duplicate was not processed. The winner's order will become
-                    // visible for subsequent retries via the early cache above.
-                    if let Err(e) = state.db.rollback_nonce(&mandate.nonce) {
-                        tracing::error!(error = %e, nonce = %mandate.nonce, "failed to roll back nonce after duplicate in-flight rejection");
-                    }
-                    // Velocity was charged before the reservation race;
-                    // no order was placed, so refund the exact window charged.
-                    if let Some(window_start) = velocity_window
-                        && let Err(e) = state.db.refund_velocity(agent_id, window_start)
-                    {
-                        tracing::error!(error = %e, "failed to refund velocity after duplicate in-flight rejection");
-                    }
-                    // Note: we do not clear the winner's pending; winner will finalize.
-                    label = "REJECT";
-                    reason = "duplicate mandate_id: order already in flight".into();
-                }
-            } else {
-                match state.gateway.create_order(&mandate, req.amount_minor).await {
-                    Ok(order) => {
-                        if let Err(e) = state
-                            .db
-                            .finalize_reserved_order(&mandate.mandate_id, &order.id)
-                        {
-                            tracing::error!(error = %e, mandate_id = %mandate.mandate_id, "failed to finalize reserved order after gateway success");
-                        }
-                        order_id = Some(order.id);
-                    }
-                    Err(e) => {
-                        if let Err(rollback_err) = state.db.clear_pending_order(&mandate.mandate_id)
-                        {
-                            tracing::error!(error = %rollback_err, mandate_id = %mandate.mandate_id, "failed to clear pending order after gateway failure");
-                        }
-                        if let Err(rollback_err) = state.db.rollback_nonce(&mandate.nonce) {
-                            tracing::error!(error = %rollback_err, nonce = %mandate.nonce, "failed to roll back nonce after gateway failure");
-                        }
-                        // Velocity was charged before the gateway call; the
-                        // order never happened, so refund the exact window charged.
-                        if let Some(window_start) = velocity_window
-                            && let Err(rollback_err) =
-                                state.db.refund_velocity(agent_id, window_start)
-                        {
-                            tracing::error!(error = %rollback_err, "failed to refund velocity after gateway failure");
-                        }
-                        reason = format!("{reason}; gateway: {e}");
-                        label = "REJECT";
-                    }
-                }
+            _ => {
+                state.db.fail_cart(&cart.cart_id, &row.agent_id)?;
+                ("gateway rejected", None)
             }
         }
-    }
-
-    state
-        .db
-        .record_decision(
-            "/v1/checkout",
-            label,
-            &reason,
-            &mandate_payload_json(&mandate)?,
-        )
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
+    };
+    let label = if order_id.is_some() {
+        "ALLOW"
+    } else {
+        "REJECT"
+    };
+    state.db.record_decision(
+        "/v1/checkout",
+        label,
+        reason,
+        &mandate_payload_json(&mandate)?,
+    )?;
     Ok(Json(DecisionResponse {
         decision: label.into(),
-        reason,
+        reason: reason.into(),
         order_id,
         gateway: state.gateway.label().into(),
     }))
@@ -820,6 +634,8 @@ pub async fn delete_agent(
 
 #[derive(Deserialize)]
 pub struct CreateAgentRequest {
+    /// Administrator-enrolled Ed25519 verification key, standard base64.
+    pub agent_pubkey: Option<String>,
     pub agent_id: String,
     pub max_cap: Option<u64>,
     pub velocity_limit: Option<u32>,
@@ -827,6 +643,33 @@ pub struct CreateAgentRequest {
     pub allowed_merchants: Option<Vec<String>>,
 }
 
+fn valid_signing_key(encoded: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
+        .is_some_and(|key| !key.is_weak())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SigningKeyRequest {
+    agent_pubkey: String,
+}
+
+async fn bind_signing_key(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SigningKeyRequest>,
+) -> Result<StatusCode, AppError> {
+    if !valid_signing_key(&req.agent_pubkey) || !state.db.bind_key(&id, &req.agent_pubkey)? {
+        return Err(rejected_approval());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Create an agent and optionally register its checkout key.
 pub async fn create_agent(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAgentRequest>,
@@ -874,15 +717,23 @@ pub async fn create_agent(
             crate::store::MAX_VELOCITY_WINDOW_SECS
         )));
     }
+    if req
+        .agent_pubkey
+        .as_deref()
+        .is_some_and(|k| !valid_signing_key(k))
+    {
+        return Err(rejected_approval());
+    }
     // Atomic: INSERT OR IGNORE returns 0 if already exists — no separate existence check (avoids TOCTOU).
     let (inserted, new_key) = state
         .db
-        .try_create_agent(
+        .create_agent_with_key(
             id,
             req.max_cap,
             req.velocity_limit,
             req.velocity_window_secs,
             req.allowed_merchants,
+            req.agent_pubkey.as_deref(),
         )
         .map_err(|e| {
             let s = e.to_string();
@@ -1218,11 +1069,6 @@ async fn request_intent(
     let mut intent: mandate_core::IntentMandate =
         serde_json::from_slice(&body).map_err(|_| rejected_approval())?;
     let now = mandates::unix_now();
-    let key: [u8; 32] = base64::engine::general_purpose::STANDARD
-        .decode(&intent.agent_pubkey)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(rejected_approval)?;
     let valid_text = |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
     if intent.version != mandate_core::VERSION
         || intent.currency != mandate_core::CURRENCY
@@ -1235,7 +1081,9 @@ async fn request_intent(
         || intent.issued_at > now
         || intent.expires_at <= now
         || intent.expires_at > 253402300799
-        || !ed25519_dalek::VerifyingKey::from_bytes(&key).is_ok_and(|k| !k.is_weak())
+        || !valid_signing_key(&intent.agent_pubkey)
+        || intent.total_budget_minor > i64::MAX as u64
+        || !state.db.key_matches(&agent, &intent.agent_pubkey)?
         || config.origin.is_empty()
         || config.rp_id.is_empty()
     {
@@ -1493,6 +1341,10 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
         .route(
             "/v1/agents/{id}",
             get(get_agent).patch(update_agent).delete(delete_agent),
+        )
+        .route(
+            "/v1/agents/{id}/signing-key",
+            axum::routing::put(bind_signing_key),
         )
         .route("/v1/agents/{id}/rotate", post(rotate_agent_key))
         .route_layer(axum::middleware::from_fn_with_state(

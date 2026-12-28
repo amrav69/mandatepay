@@ -56,6 +56,15 @@ pub fn approval_app() -> (axum::Router, String, Db) {
 /// per-agent key (shown once). If the agent already exists, rotates to obtain
 /// a fresh usable key.
 pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) -> String {
+    ensure_key_with_pubkey(app, master, agent_id, &passkey::public_key()).await
+}
+#[allow(dead_code)]
+pub async fn ensure_key_with_pubkey(
+    app: &axum::Router,
+    master: &str,
+    agent_id: &str,
+    pubkey: &str,
+) -> String {
     use axum::{body::Body, http::Request};
     use tower::util::ServiceExt;
     let resp = app
@@ -67,7 +76,7 @@ pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) 
                 .header("content-type", "application/json")
                 .header("x-api-key", master)
                 .body(Body::from(
-                    serde_json::json!({"agent_id": agent_id}).to_string(),
+                    serde_json::json!({"agent_id": agent_id,"agent_pubkey":pubkey}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -82,6 +91,20 @@ pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) 
     if let Some(k) = body["api_key"].as_str() {
         return k.to_string();
     }
+    let bound = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/v1/agents/{agent_id}/signing-key"))
+                .header("content-type", "application/json")
+                .header("x-api-key", master)
+                .body(Body::from(
+                    serde_json::json!({"agent_pubkey":pubkey}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), 204);
     let resp = app
         .clone()
         .oneshot(

@@ -55,7 +55,10 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
                 .uri("/v1/agents")
                 .header("content-type", "application/json")
                 .header("x-api-key", &api_key)
-                .body(Body::from(json!({"agent_id": "fresh-agent"}).to_string()))
+                .body(Body::from(
+                    json!({"agent_id": "fresh-agent","agent_pubkey":common::passkey::public_key()})
+                        .to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -69,15 +72,13 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
     .unwrap();
     let agent_key = body["api_key"].as_str().unwrap().to_string();
 
-    let id = common::passkey::approve(&db, "fresh-agent", 10000).intent_id;
+    let id = common::passkey::approve(&db, "fresh-agent", 10000);
     let resp = app
         .oneshot(
             Request::post("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({"intent_id":id,"amount_minor":100}).to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 100).to_string()))
                 .unwrap(),
         )
         .await

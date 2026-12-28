@@ -34,7 +34,7 @@ pub fn terms(id: &str, cap: u64) -> IntentMandate {
         version: 2,
         intent_id: id.into(),
         principal_id: "human".into(),
-        agent_pubkey: "WGZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY=".into(),
+        agent_pubkey: public_key(),
         merchants: vec!["merchant-001".into()],
         currency: "INR".into(),
         per_order_cap_minor: cap,
@@ -55,7 +55,9 @@ pub fn assertion(hash: &[u8]) -> serde_json::Value {
     json!({"credential_id":"Y3JlZA","authenticator_data":URL.encode(auth),"client_data_json":URL.encode(client),"signature":URL.encode(sig.to_der().as_bytes())})
 }
 pub fn approve(db: &Db, agent: &str, cap: u64) -> IntentMandate {
-    let i = terms(&try_new_token("int_", 16).unwrap(), cap);
+    approve_terms(db, agent, terms(&try_new_token("int_", 16).unwrap(), cap))
+}
+pub fn approve_terms(db: &Db, agent: &str, i: IntentMandate) -> IntentMandate {
     let now = unix_now();
     db.create_intent(agent, &i, now).unwrap();
     let row = db.get_intent(&i.intent_id, now).unwrap();
@@ -65,4 +67,42 @@ pub fn approve(db: &Db, agent: &str, cap: u64) -> IntentMandate {
     };
     assert!(db.decide_intent(&row, Some(&serde_json::to_string(&proof).unwrap()), now));
     i
+}
+
+pub fn public_key() -> String {
+    STANDARD.encode(
+        ed25519_dalek::SigningKey::from_bytes(&[19; 32])
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+
+pub fn cart(i: &IntentMandate, amount: u64, tag: &str) -> mandate_core::CartMandate {
+    mandate_core::CartMandate {
+        version: 2,
+        intent_hash: hex::encode(mandate_core::intent_hash(i).unwrap()),
+        cart_id: format!("c_{tag}"),
+        merchant_id: i.merchants[0].clone(),
+        items: vec![mandate_core::CartItem {
+            sku: "book".into(),
+            name: "Book".into(),
+            qty: 1,
+            unit_price_minor: amount,
+        }],
+        currency: "INR".into(),
+        total_minor: amount,
+        created_at: i.issued_at,
+        nonce: format!("cart_nonce_{tag}"),
+    }
+}
+
+pub fn signed(i: &IntentMandate, c: &mandate_core::CartMandate) -> serde_json::Value {
+    use ed25519_dalek::Signer;
+    let sig = ed25519_dalek::SigningKey::from_bytes(&[19; 32])
+        .sign(&mandate_core::cart_bytes(c).unwrap());
+    json!({"intent_id":i.intent_id,"cart":c,"cart_signature":STANDARD.encode(sig.to_bytes())})
+}
+
+pub fn checkout(i: &IntentMandate, amount: u64) -> serde_json::Value {
+    signed(i, &cart(i, amount, &i.nonce))
 }

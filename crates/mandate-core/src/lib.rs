@@ -20,7 +20,7 @@ pub mod passkey;
 pub mod registration;
 mod types;
 
-pub use canonical::{cart_hash, intent_hash};
+pub use canonical::{cart_bytes, cart_hash, intent_hash};
 pub use checkout::{ApprovalVerifier, Approved, Ed25519Principal, verify_checkout};
 pub use error::Reject;
 pub use passkey::{PasskeyAssertion, PasskeyPrincipal};

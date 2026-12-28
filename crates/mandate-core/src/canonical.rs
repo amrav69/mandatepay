@@ -16,7 +16,8 @@ pub(crate) fn intent_bytes(i: &IntentMandate) -> Result<Vec<u8>, Reject> {
     canonical(b"mandate-core.intent.v2.", i)
 }
 
-pub(crate) fn cart_bytes(c: &CartMandate) -> Result<Vec<u8>, Reject> {
+/// Domain-separated canonical bytes signed by the agent.
+pub fn cart_bytes(c: &CartMandate) -> Result<Vec<u8>, Reject> {
     canonical(b"mandate-core.cart.v2.", c)
 }
 

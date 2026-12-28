@@ -12,7 +12,7 @@ async fn approved_intent_checkout_allow() {
     let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "agent-1").await;
     let intent = common::passkey::approve(&db, "agent-1", 50000);
-    let id = intent.intent_id;
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -21,11 +21,7 @@ async fn approved_intent_checkout_allow() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({
-                        "intent_id": id,
-                        "amount_minor": 10000
-                    })
-                    .to_string(),
+                    common::passkey::checkout(&id, 10000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -67,7 +63,7 @@ async fn master_key_cannot_create_intent_or_checkout() {
         resp.status()
     );
     let intent = common::passkey::approve(&db, "agent-master-probe", 5000);
-    let id = intent.intent_id;
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -75,9 +71,7 @@ async fn master_key_cannot_create_intent_or_checkout() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &master)
-                .body(Body::from(
-                    json!({"intent_id": id, "amount_minor": 100}).to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 100).to_string()))
                 .unwrap(),
         )
         .await
@@ -95,15 +89,13 @@ async fn agent_key_for_wrong_agent_rejected() {
     let (app, master, db) = common::approval_app();
     let key_a = ensure_agent_key(&app, &master, "agent-wrong-a").await;
     let _ = ensure_agent_key(&app, &master, "agent-wrong-b").await;
-    let id = common::passkey::approve(&db, "agent-wrong-b", 1000).intent_id;
+    let id = common::passkey::approve(&db, "agent-wrong-b", 1000);
     let resp = app
         .oneshot(
             Request::post("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &key_a)
-                .body(Body::from(
-                    json!({"intent_id":id,"amount_minor":100}).to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 100).to_string()))
                 .unwrap(),
         )
         .await

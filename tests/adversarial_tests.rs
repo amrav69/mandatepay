@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use common::{ensure_agent_key, test_app};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower::util::ServiceExt;
 
 async fn post_raw(
@@ -87,16 +87,12 @@ async fn truncated_json_rejected_as_client_error() {
 }
 
 #[tokio::test]
-async fn replayed_checkout_returns_same_order() {
+async fn replayed_checkout_rejected_without_duplicate_order() {
     let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "adv-replay").await;
     let intent = common::passkey::approve(&db, "adv-replay", 50000);
-    let id = intent.intent_id;
-    let payload = json!({
-        "intent_id": id,
-        "amount_minor": 1000
-    })
-    .to_string();
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 1000).to_string();
     let first = app
         .clone()
         .oneshot(
@@ -139,12 +135,10 @@ async fn replayed_checkout_returns_same_order() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(second_body["decision"], "ALLOW");
-    assert_eq!(second_body["order_id"].as_str().unwrap(), order_id);
-    assert!(
-        second_body["reason"]
-            .as_str()
-            .unwrap()
-            .contains("idempotent replay")
+    assert_eq!(second_body["decision"], "REJECT");
+    assert!(second_body["order_id"].is_null());
+    assert_eq!(
+        db.get_cached_order(&format!("c_{}", id.nonce)).unwrap(),
+        Some(order_id)
     );
 }
