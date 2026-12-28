@@ -122,7 +122,7 @@ SVG = f"""<svg xmlns="http://www.w3.org/2000/svg" width="720" height="320" viewB
 
   <!-- ── RIGHT PANEL: Verification log ── -->
   <text x="386" y="56" font-family="JetBrains Mono,monospace" font-size="9"
-    font-weight="700" fill="#00D9FF" letter-spacing="1">VERIFICATION LOG  · 9 GATES</text>
+    font-weight="700" fill="#00D9FF" letter-spacing="1">VERIFICATION LOG  · 13 GATES</text>
 
   <!-- Gate rows: 13 policy checks (illustrative timings) -->
   <!-- 1 -->

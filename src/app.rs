@@ -32,7 +32,7 @@ pub struct AppState {
     pub authority: Authority,
     pub db: Db,
     pub gateway: Gateway,
-    /// Master/admin key for `/v1/agents*` management only; never valid for mandates/checkout.
+    /// Master/admin key for `/v1/agents*` management and private reads; never valid for checkout.
     pub api_key: String,
     pub max_mandate_cap: u64,
 }
@@ -153,7 +153,7 @@ pub fn parse_prune_interval_secs() -> u64 {
     }
 }
 
-/// Master key (admin): gates `/v1/agents*` management endpoints only.
+/// Master key (admin): gates `/v1/agents*` management and dashboard data.
 /// Agent routes resolve ownership from the presented key.
 pub async fn require_api_key(
     State(state): State<Arc<AppState>>,
@@ -162,7 +162,14 @@ pub async fn require_api_key(
 ) -> Result<axum::response::Response, AppError> {
     let provided = extract_api_key(req.headers());
     match provided {
-        Some(k) if verify_api_key(&k, &state.api_key) => Ok(next.run(req).await),
+        Some(k) if verify_api_key(&k, &state.api_key) => {
+            let mut response = next.run(req).await;
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            Ok(response)
+        }
         _ => Err(AppError::Unauthorized("invalid or missing API key".into())),
     }
 }
@@ -331,10 +338,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
     Json(json!({ "status": "ok", "gateway": state.gateway.label() }))
 }
 
-/// H5: redact mandate nonces in public decision reads. Callers presenting a valid
-/// master key see full payloads; unauthenticated callers (dashboard) see payloads
-/// with `nonce` replaced by a prefix, preventing bulk nonce harvesting while
-/// keeping the demo readable.
+/// Defense in depth for decision payloads outside the master scope.
 fn redact_payload(payload: &str, authed: bool) -> String {
     if authed {
         return payload.to_string();
@@ -392,7 +396,7 @@ pub async fn list_decisions(
     Ok(Json(json!({ "decisions": redacted })))
 }
 
-/// Backwards-compat alias `/v1/metrics` serves this same handler; both are public.
+/// Backwards-compat alias `/v1/metrics` serves this same handler; both require the master key.
 pub async fn ledger_stats(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -1337,6 +1341,12 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
     // Agent routes resolve the owner from the key inside each handler.
     // C2: agent list requires the master key, matching single-agent reads.
     let master_protected = Router::new()
+        .route("/v1/decisions", get(list_decisions))
+        .route("/v1/decisions/{id}", get(get_decision))
+        .route("/v1/decisions/{id}/verify", get(verify_decision))
+        .route("/v1/chain/verify", get(chain_verify))
+        .route("/v1/stats", get(ledger_stats))
+        .route("/v1/metrics", get(ledger_stats))
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route(
             "/v1/agents/{id}",
@@ -1370,18 +1380,12 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
         .route("/approve/{id}", get(approval_page).post(decide))
         .layer(Extension(Arc::new(config)));
 
-    // Public reads: health + dashboard + ledger/stats for demo. In production, gate /v1/decisions/* and /v1/agents behind read-auth or a redacted view.
+    // Public dashboard shell. Ledger and agent data require the master key.
     Router::new()
         .route("/", get(dashboard))
         .route("/register", get(register_page))
         .route("/health", get(health))
-        .route("/v1/decisions", get(list_decisions))
-        .route("/v1/decisions/{id}", get(get_decision))
-        .route("/v1/decisions/{id}/verify", get(verify_decision))
         .route("/v1/verify", post(verify_mandate))
-        .route("/v1/chain/verify", get(chain_verify))
-        .route("/v1/stats", get(ledger_stats))
-        .route("/v1/metrics", get(ledger_stats))
         .merge(master_protected)
         .merge(enroll_protected)
         .layer(axum::middleware::from_fn(cors_middleware))
