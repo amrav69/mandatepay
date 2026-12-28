@@ -45,12 +45,27 @@ jobs:
           cargo deny check advisories
 
       - name: Attack suite against live server
+        timeout-minutes: 10
         run: |
+          set -euo pipefail
           export CI_SEED=$(openssl rand -base64 32)
           export CI_API_KEY=$(openssl rand -base64 32)
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_MAX_CAP=100000 MANDATEPAY_SEED=$CI_SEED cargo run --bin mandatepay &
-          for i in {1..30}; do curl -s http://127.0.0.1:8080/health | grep -q '"status":"ok"' && break; sleep 1; done
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED cargo run --bin eval
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED cargo run --bin chaos
-          curl -s http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
+          cargo build --locked --bin mandatepay --bin eval --bin chaos
+          export MANDATEPAY_API_KEY="$CI_API_KEY" MANDATEPAY_SEED="$CI_SEED"
+          MANDATEPAY_MAX_CAP=100000 ./target/debug/mandatepay &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            kill -0 "$server_pid"
+            if curl -fs http://127.0.0.1:8080/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health | grep -q '"status":"ok"'
+          ./target/debug/eval
+          ./target/debug/chaos
+          # Chain verification is a protected read. Supply the key via stdin.
+          curl -fsS -H @- http://127.0.0.1:8080/v1/chain/verify <<< "x-api-key: $CI_API_KEY" |
+            grep -q '"chain_valid":true'
 
