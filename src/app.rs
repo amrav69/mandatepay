@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{Path, Query, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
@@ -36,11 +36,16 @@ pub struct AppState {
     pub gateway: Gateway,
     /// Master/admin key for `/v1/agents*` management only; never valid for mandates/checkout.
     pub api_key: String,
+    pub max_mandate_cap: u64,
+}
+
+/// Configuration scoped to the registration routes. The default disables enrollment.
+#[derive(Default)]
+pub struct EnrollmentConfig {
     /// Human-only key that gates passkey enrollment. Deliberately separate from
     /// `api_key`: agent processes bootstrap with the master key, so enrollment
     /// must not accept it. Empty disables enrollment (fail closed).
     pub enroll_key: String,
-    pub max_mandate_cap: u64,
     /// WebAuthn relying-party id (`RP_ID`, default "localhost"); hashed into
     /// authenticator data and checked on every ceremony.
     pub rp_id: String,
@@ -144,10 +149,7 @@ pub fn parse_origin() -> String {
 pub fn parse_enroll_key() -> String {
     match std::env::var("MANDATEPAY_ENROLL_KEY") {
         Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => {
-            tracing::warn!("MANDATEPAY_ENROLL_KEY is not set; passkey registration is disabled");
-            String::new()
-        }
+        _ => String::new(),
     }
 }
 
@@ -155,7 +157,7 @@ pub fn parse_enroll_key() -> String {
 /// from the master key. Sharing them would hand enrollment to every master-key
 /// holder, including agent bootstrap processes, which defeats the boundary.
 pub fn enroll_key_is_distinct(api_key: &str, enroll_key: &str) -> bool {
-    enroll_key.is_empty() || enroll_key != api_key
+    enroll_key.trim().is_empty() || enroll_key.trim() != api_key.trim()
 }
 
 /// Background prune cadence (`MANDATEPAY_PRUNE_INTERVAL_SECS`, default hourly).
@@ -192,17 +194,22 @@ pub async fn require_api_key(
 /// key because agent processes bootstrap with the master key; if enrollment
 /// accepted that key, a compromised agent could enroll a passkey for a human
 /// and later forge approval. Unset key disables enrollment entirely.
-pub async fn require_enroll_key(
+async fn require_enroll_key(
     State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, AppError> {
-    if state.enroll_key.is_empty() {
+    if config.enroll_key.trim().is_empty()
+        || !enroll_key_is_distinct(&state.api_key, &config.enroll_key)
+        || config.rp_id.trim().is_empty()
+        || config.origin.trim().is_empty()
+    {
         return Err(AppError::Forbidden("passkey enrollment is disabled".into()));
     }
     let provided = extract_api_key(req.headers());
     match provided {
-        Some(k) if verify_api_key(&k, &state.enroll_key) => Ok(next.run(req).await),
+        Some(k) if verify_api_key(&k, &config.enroll_key) => Ok(next.run(req).await),
         _ => Err(AppError::Unauthorized(
             "invalid or missing enrollment key".into(),
         )),
@@ -1061,6 +1068,7 @@ fn canonical_credential_id(raw: &str) -> Result<String, AppError> {
 /// Body of POST /v1/passkeys/register/options.
 #[derive(Deserialize)]
 pub struct PasskeyOptionsRequest {
+    /// Human account that will own the credential.
     pub principal_id: String,
 }
 
@@ -1081,15 +1089,17 @@ pub struct PasskeyOptions {
 /// the raw browser registration response.
 #[derive(Deserialize)]
 pub struct PasskeyRegisterRequest {
+    /// Single-use id returned by the options endpoint.
     pub challenge_id: String,
+    /// Browser response and the principal who requested registration.
     pub input: RegistrationInput,
 }
 
 /// Issue a single-use registration challenge (enrollment-key-gated), bound to
-/// the principal it was minted for. The challenge bytes stay server-side; the
-/// client sees base64url of them plus the rp id.
+/// the principal it was minted for. Return the challenge as unpadded base64url.
 pub async fn passkey_register_options(
     State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
     Json(body): Json<PasskeyOptionsRequest>,
 ) -> Result<Json<PasskeyOptions>, AppError> {
     let principal_id = body.principal_id.trim().to_string();
@@ -1103,7 +1113,7 @@ pub async fn passkey_register_options(
     Ok(Json(PasskeyOptions {
         challenge_id,
         challenge: b64url_encode(&challenge),
-        rp_id: state.rp_id.clone(),
+        rp_id: config.rp_id.clone(),
         user_id: b64url_encode(principal_id.as_bytes()),
     }))
 }
@@ -1115,6 +1125,7 @@ pub async fn passkey_register_options(
 /// about why); a duplicate credential is 409.
 pub async fn passkey_register(
     State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let parsed: PasskeyRegisterRequest = serde_json::from_slice(&body)
@@ -1132,8 +1143,9 @@ pub async fn passkey_register(
     ) else {
         return Err(AppError::BadRequest("registration rejected".into()));
     };
-    let mut principal = verify_registration(&parsed.input, &challenge, &state.rp_id, &state.origin)
-        .map_err(|_| AppError::BadRequest("registration rejected".into()))?;
+    let mut principal =
+        verify_registration(&parsed.input, &challenge, &config.rp_id, &config.origin)
+            .map_err(|_| AppError::BadRequest("registration rejected".into()))?;
     // Bind the stored row to the same canonical values used by the challenge.
     principal.principal_id = principal_id;
     principal.credential_id = canonical_credential_id(&parsed.input.credential_id)?;
@@ -1147,11 +1159,7 @@ pub async fn passkey_register(
             Json(json!({ "error": "credential already registered" })),
         ));
     }
-    tracing::info!(
-        principal_id = %principal.principal_id,
-        credential_id = %principal.credential_id,
-        "passkey registered"
-    );
+    tracing::info!("passkey registered");
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -1332,7 +1340,13 @@ async fn cors_middleware(req: Request, next: Next) -> impl IntoResponse {
     res
 }
 
+/// Build the API with passkey enrollment disabled.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_enrollment(state, EnrollmentConfig::default())
+}
+
+/// Build the API with explicit, server-only WebAuthn registration settings.
+pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConfig) -> Router {
     // C1: agent-key routes do their own per-agent verification inside handlers
     // (they need the body agent_id), so they are NOT behind the master middleware.
     // C2: agent list requires the master key, matching single-agent reads.
@@ -1359,7 +1373,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_enroll_key,
-        ));
+        ))
+        .layer(Extension(Arc::new(config)));
 
     // Public reads: health + dashboard + ledger/stats for demo. In production, gate /v1/decisions/* and /v1/agents behind read-auth or a redacted view.
     Router::new()

@@ -11,12 +11,11 @@ use axum::{Router, body::Body, http::Request};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mandate_core::RegistrationInput;
 use mandatepay::{
-    app::{AppState, build_router, enroll_key_is_distinct},
+    app::{AppState, EnrollmentConfig, build_router_with_enrollment, enroll_key_is_distinct},
     gateway::Gateway,
     mandates::Authority,
     store::Db,
 };
-use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -43,18 +42,25 @@ const SPKI_P256_PREFIX: [u8; 26] = [
 /// purpose, exactly like production.
 fn app_with_db() -> (Router, Db, String, String) {
     let master_key = common::random_test_key();
+    let (app, db) = enrollment_app(&master_key, ENROLL_KEY);
+    (app, db, master_key, ENROLL_KEY.to_string())
+}
+
+fn enrollment_app(master_key: &str, enroll_key: &str) -> (Router, Db) {
     let db = Db::open(":memory:").expect("in-memory db");
     let state = Arc::new(AppState {
         authority: Authority::from_seed([7u8; 32]),
         db: db.clone(),
         gateway: Gateway::Mock,
-        api_key: master_key.clone(),
-        enroll_key: ENROLL_KEY.to_string(),
+        api_key: master_key.to_string(),
         max_mandate_cap: 100_000,
+    });
+    let config = EnrollmentConfig {
+        enroll_key: enroll_key.to_string(),
         rp_id: RP_ID.to_string(),
         origin: ORIGIN.to_string(),
-    });
-    (build_router(state), db, master_key, ENROLL_KEY.to_string())
+    };
+    (build_router_with_enrollment(state, config), db)
 }
 
 /// POST JSON (or a raw body) with an optional x-api-key; returns (status, body).
@@ -83,17 +89,23 @@ async fn post_json(app: &Router, uri: &str, key: Option<&str>, body: Value) -> (
     send(app, uri, key, Body::from(body.to_string())).await
 }
 
-/// The fake authenticator's P-256 key: fixed seed bytes, no randomness.
-fn passkey() -> SigningKey {
-    let seed = [7u8; 32];
-    SigningKey::from_bytes(&seed.into()).unwrap()
+/// Uncompressed SEC1 public point from the original P-256 test signing key
+/// (32 bytes of 0x07). Registration sends only public bytes. The signing
+/// and assertion round trip is exercised in mandate-core's registration tests.
+fn passkey() -> [u8; 65] {
+    [
+        0x04, 0x1e, 0x18, 0x53, 0x2f, 0xd4, 0x75, 0x4c, 0x02, 0xf3, 0x04, 0x1d, 0x9c, 0x75, 0xce,
+        0xb3, 0x3b, 0x83, 0xff, 0xd8, 0x1a, 0xc7, 0xce, 0x4f, 0xe8, 0x82, 0xcc, 0xb1, 0xc9, 0x8b,
+        0xc5, 0x89, 0x6e, 0xa4, 0x6c, 0x31, 0x1c, 0x4e, 0x2f, 0xf4, 0x0d, 0xd9, 0x6a, 0x36, 0x53,
+        0xe6, 0xe4, 0x54, 0x45, 0xd3, 0x2d, 0xfe, 0x48, 0x6e, 0xce, 0xd7, 0x5c, 0x7a, 0x90, 0xc6,
+        0xa1, 0x88, 0x81, 0xc0, 0xa3,
+    ]
 }
 
 /// The fake authenticator's public key as SPKI DER, as getPublicKey() returns.
-fn spki(key: &SigningKey) -> Vec<u8> {
-    let point = key.verifying_key().to_sec1_point(false);
+fn spki(point: &[u8; 65]) -> Vec<u8> {
     let mut out = SPKI_P256_PREFIX.to_vec();
-    out.extend_from_slice(point.as_bytes());
+    out.extend_from_slice(point);
     out
 }
 
@@ -190,6 +202,34 @@ async fn get_options(app: &Router, key: &str) -> (String, [u8; 32]) {
 fn assert_rejected(status: u16, body: &Value) {
     assert_eq!(status, 400, "body: {body}");
     assert_eq!(body, &json!({ "error": "registration rejected" }));
+}
+
+#[tokio::test]
+async fn registration_page_is_public_but_never_includes_server_keys() {
+    let (app, _, master, enrollment) = app_with_db();
+    let response = app
+        .oneshot(Request::get("/register").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-frame-options"], "DENY");
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(page.contains("navigator.credentials.create"));
+    assert!(!page.contains(&master));
+    assert!(!page.contains(&enrollment));
+}
+
+#[tokio::test]
+async fn shared_key_disables_both_routes_even_when_router_is_built_directly() {
+    let (app, _) = enrollment_app(ENROLL_KEY, ENROLL_KEY);
+    for route in ["/v1/passkeys/register/options", "/v1/passkeys/register"] {
+        let (status, _) = post_json(&app, route, Some(ENROLL_KEY), json!({})).await;
+        assert_eq!(status, 403);
+    }
 }
 
 #[tokio::test]
