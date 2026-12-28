@@ -184,7 +184,126 @@ CREATE TABLE IF NOT EXISTS challenges (
     expires_at INTEGER NOT NULL,
     used INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS intents (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    intent_json TEXT NOT NULL,
+    intent_hash BLOB NOT NULL UNIQUE CHECK(length(intent_hash)=32),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','expired')),
+    assertion_json TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 ";
+
+/// Stored intent and the canonical hash the authenticator must sign.
+pub struct StoredIntent {
+    /// Agent that created the request.
+    pub agent_id: String,
+    /// Exact proposed terms.
+    pub intent: mandate_core::IntentMandate,
+    /// Original challenge.
+    pub hash: [u8; 32],
+    /// Current lifecycle state, including expiration.
+    pub status: String,
+    /// Latest time for the human to respond.
+    pub deadline: u64,
+}
+
+impl Db {
+    /// Resolve a unique agent from a presented key, never a caller-supplied identity.
+    pub fn intent_agent(&self, key: &str) -> Option<String> {
+        if key.trim().is_empty() {
+            return None;
+        }
+        self.0
+            .lock()
+            .ok()?
+            .query_row(
+                "SELECT min(agent_id) FROM agents WHERE api_key_hash=?1 HAVING count(*)=1",
+                [hash_candidate(key.trim())],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Persist an intent once. Reusing the same signed challenge is forbidden.
+    pub fn create_intent(
+        &self,
+        agent: &str,
+        intent: &mandate_core::IntentMandate,
+        now: u64,
+    ) -> Option<()> {
+        let hash = mandate_core::intent_hash(intent).ok()?;
+        let deadline = intent.expires_at.min(now.checked_add(900)?);
+        if deadline <= now {
+            return None;
+        }
+        let now = i64::try_from(now).ok()?;
+        let deadline = i64::try_from(deadline).ok()?;
+        self.0.lock().ok()?.execute(
+            "INSERT INTO intents(id,agent_id,intent_json,intent_hash,status,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,'pending',?5,?6)",
+            params![intent.intent_id,agent,serde_json::to_string(intent).ok()?,hash.as_slice(),now,deadline]).ok()?;
+        Some(())
+    }
+
+    /// Read stored terms only if their canonical hash and id still match.
+    pub fn get_intent(&self, id: &str, now: u64) -> Option<StoredIntent> {
+        let now = i64::try_from(now).ok()?;
+        let db = self.0.lock().ok()?;
+        db.execute("UPDATE intents SET status='expired' WHERE id=?1 AND status='pending' AND expires_at<=?2",params![id,now]).ok()?;
+        let (agent_id,raw,hash,status,deadline):(String,String,[u8;32],String,i64)=db.query_row(
+            "SELECT agent_id,intent_json,intent_hash,status,expires_at FROM intents WHERE id=?1",[id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).ok()?;
+        let intent: mandate_core::IntentMandate = serde_json::from_str(&raw).ok()?;
+        if intent.intent_id != id || mandate_core::intent_hash(&intent).ok()? != hash {
+            return None;
+        }
+        Some(StoredIntent {
+            agent_id,
+            intent,
+            hash,
+            status,
+            deadline: u64::try_from(deadline).ok()?,
+        })
+    }
+
+    /// Only one decision can win, and only for the unchanged pending proposal.
+    pub fn decide_intent(&self, row: &StoredIntent, assertion: Option<&str>, now: u64) -> bool {
+        let (Ok(now), Ok(deadline)) = (i64::try_from(now), i64::try_from(row.deadline)) else {
+            return false;
+        };
+        let Ok(db) = self.0.lock() else { return false };
+        let Ok(raw) = serde_json::to_string(&row.intent) else {
+            return false;
+        };
+        let status = if assertion.is_some() {
+            "approved"
+        } else {
+            "rejected"
+        };
+        matches!(db.execute(
+            "UPDATE intents SET status=?1, assertion_json=?2 WHERE id=?3 AND status='pending'
+             AND expires_at>?4 AND intent_hash=?5 AND intent_json=?6 AND agent_id=?7 AND expires_at=?8",
+            params![status,assertion,row.intent.intent_id,now,row.hash.as_slice(),raw,row.agent_id,deadline]),Ok(1))
+    }
+
+    /// List only credentials scoped to this principal and deployment.
+    pub fn approval_credentials(
+        &self,
+        principal: &str,
+        rp: &str,
+        origin: &str,
+    ) -> Option<Vec<String>> {
+        let db = self.0.lock().ok()?;
+        let mut stmt=db.prepare("SELECT credential_id FROM passkeys WHERE principal_id=?1 AND rp_id=?2 AND origin=?3").ok()?;
+        stmt.query_map(params![principal, rp, origin], |r| r.get(0))
+            .ok()?
+            .collect::<rusqlite::Result<_>>()
+            .ok()
+    }
+}
 
 impl Db {
     fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
