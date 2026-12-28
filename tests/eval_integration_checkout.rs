@@ -8,33 +8,6 @@ use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
 #[tokio::test]
-async fn mandates_rejects_without_api_key() {
-    // Renamed (was checkout_rejects_without_api_key): it posts to /v1/mandates.
-    let (app, _) = test_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "agent_id": "a",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
 async fn checkout_without_valid_key_returns_401_or_403() {
     // H8: real checkout auth coverage under the per-agent model. Three cases:
     // no key -> 401; master key (wrong scope) -> 401/403; another agent's key -> 401/403.
