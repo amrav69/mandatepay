@@ -1305,6 +1305,248 @@ pub async fn register_page() -> impl IntoResponse {
     )
 }
 
+fn rejected_approval() -> AppError {
+    AppError::BadRequest("approval rejected".into())
+}
+
+fn intent_owner(state: &AppState, headers: &axum::http::HeaderMap) -> Result<String, AppError> {
+    extract_api_key(headers)
+        .and_then(|key| state.db.intent_agent(&key))
+        .ok_or_else(|| AppError::Unauthorized("agent key required".into()))
+}
+
+async fn request_intent(
+    State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, AppError> {
+    let agent = intent_owner(&state, &headers)?;
+    let mut intent: mandate_core::IntentMandate =
+        serde_json::from_slice(&body).map_err(|_| rejected_approval())?;
+    let now = mandates::unix_now();
+    let key: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(&intent.agent_pubkey)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(rejected_approval)?;
+    let valid_text = |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
+    if intent.version != mandate_core::VERSION
+        || intent.currency != mandate_core::CURRENCY
+        || intent.per_order_cap_minor == 0
+        || intent.total_budget_minor < intent.per_order_cap_minor
+        || intent.merchants.is_empty()
+        || !intent.merchants.iter().all(|m| valid_text(m))
+        || !valid_text(&intent.principal_id)
+        || !valid_text(&intent.nonce)
+        || intent.issued_at > now
+        || intent.expires_at <= now
+        || intent.expires_at > 253402300799
+        || !ed25519_dalek::VerifyingKey::from_bytes(&key).is_ok_and(|k| !k.is_weak())
+        || config.origin.is_empty()
+        || config.rp_id.is_empty()
+    {
+        return Err(rejected_approval());
+    }
+    // The link grants access to review and reject. Always generate the id server-side.
+    intent.intent_id = mandates::try_new_token("int_", 32).map_err(|_| rejected_approval())?;
+    state
+        .db
+        .create_intent(&agent, &intent, now)
+        .ok_or_else(rejected_approval)?;
+    let url = format!("{}/approve/{}", config.origin, intent.intent_id);
+    if let (Ok(token), Ok(chat)) = (
+        std::env::var("TELEGRAM_BOT_TOKEN"),
+        std::env::var("TELEGRAM_CHAT_ID"),
+    ) && !token.trim().is_empty()
+        && !chat.trim().is_empty()
+    {
+        let text = url.clone();
+        tokio::spawn(async move {
+            if !notify_approval(&token, &chat, &text).await {
+                tracing::warn!("approval notification failed");
+            }
+        });
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"intent_id":intent.intent_id,"approve_url":url})),
+    ))
+}
+
+async fn notify_approval(token: &str, chat: &str, url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .json(&json!({"chat_id":chat,"text":url}))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+async fn intent_status(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    let agent = intent_owner(&state, &headers)?;
+    let row = state
+        .db
+        .get_intent(&id, mandates::unix_now())
+        .filter(|r| r.agent_id == agent)
+        .ok_or_else(|| AppError::NotFound("intent".into()))?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"status":row.status,"intent_hash":hex::encode(row.hash)})),
+    ))
+}
+
+async fn decide(
+    State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, AppError> {
+    use mandate_core::{ApprovalVerifier, PasskeyAssertion, PrincipalApproval};
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t == "application/json")
+        || headers
+            .get(header::ORIGIN)
+            .is_some_and(|o| o != config.origin.as_str())
+    {
+        return Err(rejected_approval());
+    }
+    let row = state
+        .db
+        .get_intent(&id, mandates::unix_now())
+        .filter(|r| r.status == "pending")
+        .ok_or_else(rejected_approval)?;
+    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|_| rejected_approval())?;
+    let assertion = if data == json!({"reject":true}) {
+        None
+    } else {
+        let input: PasskeyAssertion =
+            serde_json::from_slice(&body).map_err(|_| rejected_approval())?;
+        let principal = state
+            .db
+            .get_passkey(&input.credential_id)
+            .ok()
+            .flatten()
+            .filter(|p| {
+                p.principal_id == row.intent.principal_id
+                    && p.rp_id == config.rp_id
+                    && p.origin == config.origin
+            })
+            .ok_or_else(rejected_approval)?;
+        let approval = PrincipalApproval {
+            principal_id: row.intent.principal_id.clone(),
+            signature: base64::engine::general_purpose::STANDARD.encode(&body),
+        };
+        principal
+            .verify(&row.hash, &approval)
+            .map_err(|_| rejected_approval())?;
+        Some(serde_json::to_string(&approval).map_err(|_| rejected_approval())?)
+    };
+    if !state
+        .db
+        .decide_intent(&row, assertion.as_deref(), mandates::unix_now())
+    {
+        return Err(rejected_approval());
+    }
+    Ok(Json(
+        json!({"status":if assertion.is_some(){"approved"}else{"rejected"}}),
+    ))
+}
+
+async fn approval_page(
+    State(state): State<Arc<AppState>>,
+    Extension(config): Extension<Arc<EnrollmentConfig>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let row = state
+        .db
+        .get_intent(&id, mandates::unix_now())
+        .filter(|r| r.status == "pending")
+        .ok_or_else(rejected_approval)?;
+    let i = &row.intent;
+    let credentials = state
+        .db
+        .approval_credentials(&i.principal_id, &config.rp_id, &config.origin)
+        .ok_or_else(rejected_approval)?;
+    let money = |v: u64| format!("₹{}.{:02}", v / 100, v % 100);
+    let payload = json!({"agent":row.agent_id,"key":i.agent_pubkey,"principal":i.principal_id,"merchants":i.merchants,
+        "limit":money(i.per_order_cap_minor),"budget":money(i.total_budget_minor),"expiry":i.expires_at,"deadline":row.deadline,
+        "challenge":b64url_encode(&row.hash),"rp":config.rp_id,"ids":credentials});
+    let html = APPROVAL_PAGE.replace("__DATA__", &b64url_encode(payload.to_string().as_bytes()));
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        ],
+        Html(html),
+    ))
+}
+
+const APPROVAL_PAGE: &str = r#"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Review intent · MandatePay</title>
+<style>
+body{font:17px/1.45 system-ui;margin:2rem auto;max-width:29rem;padding:0 1.2rem;color:#172b36}
+h1{font-size:1.65rem}dt{font-size:.84rem;color:#526270;margin-top:.9rem}
+dd{margin:0;font-weight:600;overflow-wrap:anywhere;unicode-bidi:plaintext}
+button{font:inherit;padding:.8rem;border:1px solid #12624f;border-radius:.5rem;background:white;color:#12624f}
+#approve{background:#12624f;color:white}button:disabled{opacity:.55}
+</style>
+<body><strong>MandatePay</strong><h1>Review spending request</h1>
+<dl id="terms"></dl>
+<button id="approve">Approve with passkey</button> <button id="reject">Reject</button>
+<p role="status" id="result"></p>
+<script>
+const decode=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+const encode=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+const data=JSON.parse(new TextDecoder().decode(decode('__DATA__')));
+const date=t=>new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST';
+function show(name,value){
+ const dt=document.createElement('dt'),dd=document.createElement('dd');
+ dt.textContent=name;dd.textContent=value;document.querySelector('#terms').append(dt,dd);
+}
+show('Agent',data.agent);show('Principal',data.principal);
+for(const m of data.merchants)show('Merchant',m);
+show('Per order',data.limit);show('Total budget',data.budget);
+show('Mandate expires',date(data.expiry));show('Respond by',date(data.deadline));show('Agent public key',data.key);
+const yes=document.querySelector('#approve'),no=document.querySelector('#reject'),msg=document.querySelector('#result');
+if(!data.ids.length){yes.disabled=true;msg.textContent='No registered passkey for this account.'}
+async function submit(approve){
+ yes.disabled=no.disabled=true;
+ try{
+ let body={reject:true};
+ if(approve){
+ const c=await navigator.credentials.get({publicKey:{rpId:data.rp,challenge:decode(data.challenge),userVerification:'required',
+ allowCredentials:data.ids.map(id=>({type:'public-key',id:decode(id)}))}});
+ body={credential_id:encode(c.rawId),client_data_json:encode(c.response.clientDataJSON),
+ authenticator_data:encode(c.response.authenticatorData),signature:encode(c.response.signature)};
+ }
+ const r=await fetch(location.pathname,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ if(!r.ok)throw Error();
+ msg.textContent=approve?'Approved':'Rejected';
+ }catch{msg.textContent='Decision failed. Reload to check the request.'}
+}
+yes.onclick=()=>submit(true);no.onclick=()=>submit(false);
+</script></body></html>"#;
+
 // Allow https://*.vercel.app frontend to call this API when deployed separately.
 // Permissive * is intentional for Buildathon demo; tighten to exact origin in prod.
 async fn cors_middleware(req: Request, next: Next) -> impl IntoResponse {
@@ -1374,6 +1616,9 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
             state.clone(),
             require_enroll_key,
         ))
+        .route("/v1/intents", post(request_intent))
+        .route("/v1/intents/{id}", get(intent_status))
+        .route("/approve/{id}", get(approval_page).post(decide))
         .layer(Extension(Arc::new(config)));
 
     // Public reads: health + dashboard + ledger/stats for demo. In production, gate /v1/decisions/* and /v1/agents behind read-auth or a redacted view.
