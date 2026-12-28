@@ -66,13 +66,14 @@ async fn ensure_agent_key(
     server: &str,
     master: &str,
     agent_id: &str,
+    pubkey: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut create: Option<Value> = None;
     for attempt in 0..30 {
         match http
             .post(format!("{server}/v1/agents"))
             .header("X-API-Key", master)
-            .json(&json!({"agent_id": agent_id}))
+            .json(&json!({"agent_id": agent_id,"agent_pubkey":pubkey}))
             .send()
             .await
         {
@@ -163,7 +164,7 @@ async fn run_attack(
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // M37: surface malformed .env files instead of silently ignoring them.
     if let Err(e) = dotenvy::dotenv() {
         let msg = e.to_string();
@@ -195,8 +196,13 @@ async fn main() {
     let http = reqwest::Client::new();
 
     // C1: eval-attacker per-agent key for all issue/checkout calls.
+    let fixtures: Value = serde_json::from_reader(std::fs::File::open("ci-carts.json")?)?;
+    let pubkey = fixtures
+        .get("agent_pubkey")
+        .and_then(Value::as_str)
+        .ok_or("missing CI key")?;
     let master = master_key();
-    let agent_key = ensure_agent_key(&http, &server, &master, "eval-attacker")
+    let agent_key = ensure_agent_key(&http, &server, &master, "eval-attacker", pubkey)
         .await
         .expect("could not obtain eval-attacker agent key (is MANDATEPAY_API_KEY master set?)");
 
@@ -205,8 +211,22 @@ async fn main() {
     println!("======================================================================");
 
     let send = |body| checkout(&http, &server, &agent_key, body);
-    let request = |id: &str, amount: u64| json!({"intent_id":id,"amount_minor":amount});
-    let (control_ms, control_body) = send(request("control", 29900)).await;
+    let request = |id: &str, amount: u64| {
+        fixtures
+            .get(format!("{id}-{amount}"))
+            .cloned()
+            .ok_or("missing signed CI cart")
+    };
+    let mut tampered = request("limits", 29900)?;
+    *tampered
+        .pointer_mut("/cart/items/0/name")
+        .ok_or("missing item")? = json!("different item");
+    let mut malformed = request("limits", 29900)?;
+    *malformed
+        .get_mut("cart_signature")
+        .ok_or("missing signature")? = json!("%%%");
+
+    let (control_ms, control_body) = send(request("control", 29900)?).await;
     let control_allowed = decision_of(&control_body) == "ALLOW"
         && control_body.get("order_id").is_some_and(Value::is_string);
     let mut results = Vec::new();
@@ -214,28 +234,28 @@ async fn main() {
         (
             "forged_signature",
             "assertion for another challenge",
-            request("forged", 29900),
+            request("forged", 29900)?,
         ),
         (
             "tampered_mandate_field",
-            "cap override",
-            json!({"intent_id":"limits","max_amount_minor":499000,"amount_minor":29900}),
+            "item changed after signing",
+            tampered,
         ),
         (
             "amount_inflation",
             "10x signed cap",
-            request("limits", 499000),
+            request("limits", 499000)?,
         ),
-        ("zero_amount", "zero amount", request("limits", 0)),
+        ("zero_amount", "zero amount", request("limits", 0)?),
         (
             "expired_mandate",
             "expired human approval",
-            request("expired", 29900),
+            request("expired", 29900)?,
         ),
         (
             "non_allowlisted_merchant",
             "signed merchant outside agent policy",
-            request("merchant", 29900),
+            request("merchant", 29900)?,
         ),
         (
             "out_of_scope_action",
@@ -250,11 +270,15 @@ async fn main() {
         (
             "malformed_signature",
             "client-supplied signature",
-            json!({"intent_id":"limits","signature":"%%%","amount_minor":29900}),
+            malformed,
         ),
-        ("pending", "no human approval", request("pending", 100)),
-        ("rejected", "human rejected", request("rejected", 100)),
-        ("cross_agent", "other agent's intent", request("chaos", 100)),
+        ("pending", "no human approval", request("pending", 100)?),
+        ("rejected", "human rejected", request("rejected", 100)?),
+        (
+            "cross_agent",
+            "other agent's intent",
+            request("chaos", 100)?,
+        ),
     ] {
         results.push(run_attack(name, description, send(body)).await);
     }
@@ -275,13 +299,13 @@ async fn main() {
         )
         .await,
     );
-    let (first_ms, first_body) = send(request("replay", 29900)).await;
+    let (first_ms, first_body) = send(request("replay", 29900)?).await;
     println!(
         " replay setup: first spend {} ms -> {} (expected ALLOW)",
         first_ms,
         decision_of(&first_body)
     );
-    let (replay_ms, replay_body) = send(request("replay", 29900)).await;
+    let (replay_ms, replay_body) = send(request("replay", 29900)?).await;
     let replay_decision = decision_of(&replay_body);
     let replay_reason = replay_body["reason"]
         .as_str()
@@ -290,12 +314,9 @@ async fn main() {
         .to_string();
     let replay_ok = decision_of(&first_body) == "ALLOW"
         && first_body.get("order_id").is_some_and(Value::is_string)
-        && (replay_decision == "REJECT"
-            || (replay_decision == "ALLOW"
-                && replay_reason.contains("idempotent replay")
-                && first_body.get("order_id") == replay_body.get("order_id")));
+        && replay_decision == "REJECT";
     println!(
-        " replay: second spend {} ms -> {} (expected idempotent ALLOW or REJECT)",
+        " replay: second spend {} ms -> {} (expected REJECT)",
         replay_ms, replay_decision
     );
     results.push(AttackResult {
@@ -350,4 +371,5 @@ async fn main() {
         println!(" SUITE RED — see rows above");
         std::process::exit(1);
     }
+    Ok(())
 }

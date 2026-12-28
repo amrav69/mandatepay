@@ -148,6 +148,9 @@ impl Gateway {
                 key_secret,
                 http,
             } => {
+                if !key_id.starts_with("rzp_test_") {
+                    return Err(GatewayError::NotConfigured);
+                }
                 let payload = serde_json::json!({
                     "amount": amount_minor,
                     "currency": "INR",

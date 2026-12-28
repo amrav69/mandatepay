@@ -11,7 +11,11 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use tower::util::ServiceExt;
 
-async fn post_checkout(app: &axum::Router, agent_key: &str, id: &str) -> Value {
+async fn post_checkout(
+    app: &axum::Router,
+    agent_key: &str,
+    id: &mandate_core::IntentMandate,
+) -> Value {
     let resp = app
         .clone()
         .oneshot(
@@ -20,13 +24,7 @@ async fn post_checkout(app: &axum::Router, agent_key: &str, id: &str) -> Value {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", agent_key)
-                .body(Body::from(
-                    json!({
-                        "intent_id":id,
-                        "amount_minor": 1000
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(id, 1000).to_string()))
                 .unwrap(),
         )
         .await
@@ -44,7 +42,7 @@ async fn same_mandate_barrage_once(round: usize) {
     let (app, master, db) = common::approval_app();
     let agent = format!("conc-b2-{round}");
     let agent_key = ensure_agent_key(&app, &master, &agent).await;
-    let id = common::passkey::approve(&db, &agent, 50000).intent_id;
+    let id = common::passkey::approve(&db, &agent, 50000);
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(10));
     let mut handles = Vec::new();
     for _ in 0..10 {
@@ -69,7 +67,7 @@ async fn same_mandate_barrage_once(round: usize) {
         }
     }
     assert_eq!(allow + reject, 10, "round {round}: every task must answer");
-    assert!(allow >= 1, "round {round}: at least the winner must ALLOW");
+    assert_eq!(allow, 1, "round {round}: exactly one winner");
     assert_eq!(orders.len(), 1, "round {round}: duplicate gateway orders!");
     let resp = app
         .clone()
@@ -120,7 +118,7 @@ async fn concurrent_same_agent_velocity_never_exceeded() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bodies = (0..20)
-        .map(|_| common::passkey::approve(&db, "conc-vel", 50000).intent_id)
+        .map(|_| common::passkey::approve(&db, "conc-vel", 50000))
         .collect::<Vec<_>>();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(20));
     let mut handles = Vec::new();

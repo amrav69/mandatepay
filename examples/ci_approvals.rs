@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::File::create_new(path)?;
     let db = Db::open(path)?;
     passkey::register(&db);
+    let mut requests = serde_json::json!({"agent_pubkey":passkey::public_key()});
     for id in [
         "control", "replay", "limits", "forged", "expired", "merchant", "pending", "rejected",
         "chaos",
@@ -33,6 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if id == "merchant" {
             terms.merchants = vec!["merchant-999".into()];
         }
+        for amount in [0, 100, 10000, 29900, 499000] {
+            let cart = passkey::cart(&terms, amount, id);
+            requests[format!("{id}-{amount}")] = passkey::signed(&terms, &cart);
+        }
         db.create_intent(agent, &terms, now)
             .ok_or("fixture creation failed")?;
         let row = db.get_intent(id, now).ok_or("missing fixture")?;
@@ -47,5 +52,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let encoded = serde_json::to_string(&proof)?;
         assert!(db.decide_intent(&row, (id != "rejected").then_some(encoded.as_str()), now));
     }
+    serde_json::to_writer(std::fs::File::create_new("ci-carts.json")?, &requests)?;
     Ok(())
 }
