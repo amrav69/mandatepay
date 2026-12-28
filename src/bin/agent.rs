@@ -26,9 +26,9 @@ struct Proposal {
 }
 
 #[derive(Deserialize)]
-struct IssuedResponse {
-    mandate: serde_json::Value,
-    signature: String,
+struct IntentResponse {
+    intent_id: String,
+    approve_url: String,
 }
 
 #[derive(Deserialize)]
@@ -217,33 +217,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
 
-    // C1: master -> per-agent key; mandates/checkout require the agent key.
-    // H10: least-privilege mandate — cap is the agreed proposal amount, not the
-    // full wallet budget, so a stolen mandate authorizes only this purchase.
     let agent_key = ensure_agent_key(&http, &server, &gov_key, &agent_id).await?;
-    let issued: IssuedResponse = http
-        .post(format!("{server}/v1/mandates"))
+    let principal = std::env::var("MANDATEPAY_PRINCIPAL_ID")?;
+    let now = mandatepay::mandates::unix_now();
+    let cap = mandate_cap_for(&proposal);
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).map_err(|_| "agent key generation failed")?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+    use base64::Engine as _;
+    let intent: IntentResponse = http
+        .post(format!("{server}/v1/intents"))
         .header("X-API-Key", &agent_key)
-        .json(&json!({
-            "agent_id": agent_id,
-            "merchant_id": proposal.merchant_id,
-            "currency": "INR",
-            "max_amount_minor": mandate_cap_for(&proposal),
-            "ttl_secs": 600
-        }))
+        .json(&mandate_core::IntentMandate {
+            version: mandate_core::VERSION,
+            intent_id: String::new(),
+            principal_id: principal,
+            agent_pubkey: base64::engine::general_purpose::STANDARD
+                .encode(key.verifying_key().to_bytes()),
+            merchants: vec![proposal.merchant_id.clone()],
+            currency: mandate_core::CURRENCY.into(),
+            per_order_cap_minor: cap,
+            total_budget_minor: cap,
+            issued_at: now,
+            expires_at: now.checked_add(600).ok_or("invalid expiry")?,
+            nonce: mandatepay::mandates::try_new_token("nonce_", 16)?,
+        })
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    println!("[agent] mandate issued: {}", issued.mandate["mandate_id"]);
-
+    // Only display this capability on an interactive terminal, never in redirected logs.
+    use std::io::{IsTerminal, Write};
+    if std::io::stdout().is_terminal() {
+        writeln!(
+            std::io::stdout(),
+            "[agent] Review on your phone at {}",
+            intent.approve_url
+        )?;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(600), async {
+        loop {
+            let status: serde_json::Value = http
+                .get(format!("{server}/v1/intents/{}", intent.intent_id))
+                .header("X-API-Key", &agent_key)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            match status.get("status").and_then(|v| v.as_str()) {
+                Some("approved") => return Ok::<(), Box<dyn std::error::Error>>(()),
+                Some("pending") => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                _ => return Err("intent not approved".into()),
+            }
+        }
+    })
+    .await??;
     let decision: CheckoutResponse = http
         .post(format!("{server}/v1/checkout"))
         .header("X-API-Key", &agent_key)
         .json(&json!({
-            "mandate": issued.mandate,
-            "signature": issued.signature,
+            "intent_id": intent.intent_id,
+            "merchant_id":proposal.merchant_id,
             "amount_minor": proposal.amount_minor
         }))
         .send()

@@ -208,6 +208,8 @@ pub struct StoredIntent {
     pub status: String,
     /// Latest time for the human to respond.
     pub deadline: u64,
+    /// Server-only WebAuthn approval bundle.
+    pub(crate) assertion: Option<String>,
 }
 
 impl Db {
@@ -253,9 +255,23 @@ impl Db {
         let now = i64::try_from(now).ok()?;
         let db = self.0.lock().ok()?;
         db.execute("UPDATE intents SET status='expired' WHERE id=?1 AND status='pending' AND expires_at<=?2",params![id,now]).ok()?;
-        let (agent_id,raw,hash,status,deadline):(String,String,[u8;32],String,i64)=db.query_row(
-            "SELECT agent_id,intent_json,intent_hash,status,expires_at FROM intents WHERE id=?1",[id],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).ok()?;
+        let (agent_id, raw, hash, status, deadline, assertion) = db
+            .query_row(
+                "SELECT agent_id, intent_json, intent_hash, status, expires_at, assertion_json
+             FROM intents WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, [u8; 32]>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .ok()?;
         let intent: mandate_core::IntentMandate = serde_json::from_str(&raw).ok()?;
         if intent.intent_id != id || mandate_core::intent_hash(&intent).ok()? != hash {
             return None;
@@ -266,6 +282,7 @@ impl Db {
             hash,
             status,
             deadline: u64::try_from(deadline).ok()?,
+            assertion,
         })
     }
 

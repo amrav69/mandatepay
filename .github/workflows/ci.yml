@@ -73,7 +73,11 @@ jobs:
           # binaries directly also avoids parallel cargos fighting over the
           # build-dir file lock.
           cargo build --bin mandatepay --bin eval --bin chaos
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_MAX_CAP=100000 MANDATEPAY_SEED=$CI_SEED ./target/debug/mandatepay &
+          cargo build --example ci_approvals
+          BIN="$PWD/target/debug"
+          cd "$(mktemp -d)"
+          "$BIN/examples/ci_approvals"
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_MAX_CAP=100000 MANDATEPAY_SEED=$CI_SEED "$BIN/mandatepay" &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
           # H9: fail fast when the server never becomes healthy instead of
@@ -84,7 +88,7 @@ jobs:
             sleep 1
           done
           if [ "$HEALTHY" != "1" ]; then echo "server never became healthy"; exit 1; fi
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED ./target/debug/eval
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED ./target/debug/chaos
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/eval"
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/chaos"
           curl -sf http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
 

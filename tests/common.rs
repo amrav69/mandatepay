@@ -1,6 +1,10 @@
+#[allow(dead_code)]
+#[path = "support/passkey.rs"]
+pub mod passkey;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use mandatepay::{
-    app::{AppState, build_router},
+    app::{AppState, EnrollmentConfig, build_router_with_enrollment},
     gateway::Gateway,
     mandates::Authority,
     store::Db,
@@ -14,6 +18,23 @@ pub fn random_test_key() -> String {
 }
 
 pub fn test_app() -> (axum::Router, String) {
+    let (app, key, _) = approval_app();
+    (app, key)
+}
+
+pub fn fixture_router(state: Arc<AppState>) -> axum::Router {
+    passkey::register(&state.db);
+    build_router_with_enrollment(
+        state,
+        EnrollmentConfig {
+            rp_id: "localhost".into(),
+            origin: "http://localhost:8080".into(),
+            enroll_key: String::new(),
+        },
+    )
+}
+
+pub fn approval_app() -> (axum::Router, String, Db) {
     // Returns (router, master_key). Per-agent keys must be minted via
     // ensure_agent_key() below; master does NOT authorize mandates/checkout (C1).
     let api_key = random_test_key();
@@ -27,7 +48,8 @@ pub fn test_app() -> (axum::Router, String) {
         api_key: api_key.clone(),
         max_mandate_cap: 100_000,
     });
-    (build_router(state), api_key)
+    let db = state.db.clone();
+    (fixture_router(state), api_key, db)
 }
 
 /// C1 helper: create `agent_id` via master-key POST /v1/agents and return its
