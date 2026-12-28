@@ -34,14 +34,14 @@ pub struct AgentPolicy {
     pub allowed_merchants: Vec<String>,
 }
 
-/// H2/M44: single source of truth for new-agent defaults. The checkout fallback
+/// Single source of truth for new-agent defaults. The checkout fallback
 /// for unknown agents uses these too (previously the looser server cap, 2x looser).
 pub const DEFAULT_AGENT_MAX_CAP: u64 = 50_000;
 pub const DEFAULT_VELOCITY_LIMIT: u32 = 50;
 pub const DEFAULT_VELOCITY_WINDOW_SECS: u64 = 60;
 /// Upper bound for velocity windows. Larger windows collapse the aligned window
 /// computation toward window_start 0 and never reset in practice; beyond a week
-/// is a caller bug, rejected at both layers (C3 covers the i64::MAX wrap).
+/// is a caller bug, rejected at both layers (including values above i64::MAX).
 pub const MAX_VELOCITY_WINDOW_SECS: u64 = 604_800;
 /// Longest mandate lifetime issuable (`ttl_secs` validator is 60..=86400).
 pub const MAX_MANDATE_TTL_SECS: u64 = 86_400;
@@ -70,7 +70,7 @@ pub struct VelocityOutcome {
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
-// M4: helpers for safe i64 -> u32/u64 conversion with explicit bounds check (no silent wrap)
+// Helpers for safe i64 -> u32/u64 conversion with explicit bounds check (no silent wrap)
 fn checked_u32(v: i64, col: usize, field: &str) -> rusqlite::Result<u32> {
     u32::try_from(v).map_err(|_| {
         rusqlite::Error::InvalidColumnType(col, field.into(), rusqlite::types::Type::Integer)
@@ -87,17 +87,17 @@ fn checked_u64(v: i64, col: usize, field: &str) -> rusqlite::Result<u64> {
     Ok(v as u64)
 }
 
-/// C3: checked u64 -> i64 for DB writes. Rejects values that would wrap negative
+/// Checked u64 -> i64 for DB writes. Rejects values that would wrap negative
 /// instead of silently storing them (stored DoS via `as i64` wrap).
 fn checked_i64(v: u64, field: &str) -> rusqlite::Result<i64> {
     i64::try_from(v)
         .map_err(|_| rusqlite::Error::InvalidParameterName(format!("{field} exceeds i64::MAX")))
 }
 
-/// C1: default allowlist for brand-new agents (per-agent value is authoritative after creation).
+/// Default allowlist for brand-new agents (per-agent value is authoritative after creation).
 pub const DEFAULT_ALLOWLIST_JSON: &str = r#"["merchant-001"]"#;
 
-/// C1: generate a fresh per-agent API key (32B base64) and its SHA256 hex hash.
+/// Generate a fresh per-agent API key (32B base64) and its SHA256 hex hash.
 /// Plaintext is returned once to the admin caller; only the hash is stored.
 pub fn generate_agent_key() -> (String, String) {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -108,7 +108,7 @@ pub fn generate_agent_key() -> (String, String) {
     (plaintext, hash)
 }
 
-/// C1: hash a candidate plaintext the same way for constant-time comparison.
+/// Hash a candidate plaintext the same way for constant-time comparison.
 fn hash_candidate(provided: &str) -> String {
     hex::encode(Sha256::digest(provided.as_bytes()))
 }
@@ -520,7 +520,7 @@ impl Db {
     pub fn open(path: &str) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        // C2 migration: handle DBs created before audit_hash/prev_hash and before orders.status
+        // Handle DBs created before audit_hash/prev_hash and before orders.status
         // Use both user_version and column existence for idempotency across upgrades.
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -540,7 +540,7 @@ impl Db {
                 [],
             )?;
         }
-        // Migration v2: orders.status for C4 pending reservation
+        // Migration v2: orders.status for pending reservation
         let has_status = Self::column_exists(&conn, "orders", "status")?;
         if !has_status {
             conn.execute(
@@ -548,7 +548,7 @@ impl Db {
                 [],
             )?;
         }
-        // Migration v3 (C1): agents.api_key_hash for per-agent keys.
+        // Migration v3: agents.api_key_hash for per-agent keys.
         // Existing rows keep '' until rotated; operator must call
         // POST /v1/agents/:id/rotate with the master key to issue a usable key.
         let has_key_hash = Self::column_exists(&conn, "agents", "api_key_hash")?;
@@ -643,7 +643,7 @@ impl Db {
         reason: &str,
         payload: &str,
     ) -> rusqlite::Result<()> {
-        // M7: rusqlite Transaction API (IMMEDIATE) instead of manual BEGIN/COMMIT
+        // rusqlite Transaction API (IMMEDIATE) instead of manual BEGIN/COMMIT
         // strings, so a COMMIT failure also rolls back and cannot leave the
         // connection stuck inside a transaction. The Mutex still serializes
         // threads; the transaction serializes at SQLite level (no chain fork).
@@ -794,7 +794,7 @@ impl Db {
     }
 
     pub fn verify_chain(&self) -> rusqlite::Result<bool> {
-        // M10: snapshot rows under the lock, then hash outside it so writers
+        // Snapshot rows under the lock, then hash outside it so writers
         // are not blocked for the whole walk. A concurrent write may land
         // after the snapshot (verified on next call) but can never corrupt
         // this verification pass.
@@ -907,7 +907,7 @@ impl Db {
         order_id: &str,
         amount: u64,
     ) -> rusqlite::Result<()> {
-        // H3: defense in depth — even though app.rs validates amount <= i64::MAX, also guard here
+        // Defense in depth — even though app.rs validates amount <= i64::MAX, also guard here
         if amount > i64::MAX as u64 {
             return Err(rusqlite::Error::InvalidParameterName(
                 "amount exceeds i64::MAX".into(),
@@ -921,7 +921,7 @@ impl Db {
         Ok(())
     }
 
-    /// C4: atomic pending reservation claimed *before* gateway call.
+    /// Atomic pending reservation claimed *before* gateway call.
     /// Returns true if reservation succeeded (we own the mandate), false if another request already holds it.
     // TODO(phase3): a stale pending row (crash between reserve and
     // finalize/clear) blocks its mandate_id forever. That failure mode is
@@ -978,7 +978,7 @@ impl Db {
         }
     }
 
-    /// C1: first-touch create. Returns (policy, Some(plaintext_key)) only when the
+    /// First-touch create. Returns (policy, Some(plaintext_key)) only when the
     /// row was newly created or a legacy row without a key was migrated; otherwise
     /// (existing keyed row) returns (policy, None) since plaintext is unrecoverable.
     pub fn get_or_create_agent(
@@ -1038,7 +1038,7 @@ impl Db {
         ))
     }
 
-    /// C1: verify a presented per-agent key against the stored SHA256 hash.
+    /// Verify a presented per-agent key against the stored SHA256 hash.
     /// Unknown agents and empty hashes fail closed.
     pub fn verify_agent_key(&self, agent_id: &str, provided: &str) -> rusqlite::Result<bool> {
         if provided.trim().is_empty() || agent_id.trim().is_empty() {
@@ -1065,7 +1065,7 @@ impl Db {
         Ok(candidate.as_bytes().ct_eq(hash.as_bytes()).into())
     }
 
-    /// C1: rotate an agent key (master-gated at HTTP layer). Returns new plaintext once.
+    /// Rotate an agent key (master-gated at HTTP layer). Returns new plaintext once.
     pub fn rotate_agent_key(&self, agent_id: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let exists: bool = conn.query_row(
@@ -1228,7 +1228,7 @@ impl Db {
         }
     }
 
-    /// H8: atomic UPDATE without read-modify-write race. Only supplied fields are updated.
+    /// Atomic UPDATE without read-modify-write race. Only supplied fields are updated.
     pub fn update_agent(
         &self,
         agent_id: &str,
@@ -1413,7 +1413,7 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// H1: filter AND sort in SQL so LIMIT/OFFSET applies to the filtered,
+    /// Filter AND sort in SQL so LIMIT/OFFSET applies to the filtered,
     /// globally-sorted set. `sort`/`desc` are allowlisted (no user input is
     /// interpolated beyond validated identifiers).
     pub fn list_agents_paginated_filtered(
@@ -1451,7 +1451,7 @@ impl Db {
         };
         if let Some(needle) = filtered {
             // Use LIKE with ESCAPE to handle % and _ safely; lowercase comparison
-            // for case-insensitive. M9: escape backslash FIRST so \% / \_ / \\
+            // for case-insensitive. Escape backslash FIRST so \% / \_ / \\
             // round-trip correctly (a bare backslash query previously matched '%').
             let pattern = format!(
                 "%{}%",

@@ -9,7 +9,7 @@ use tower::util::ServiceExt;
 
 #[tokio::test]
 async fn checkout_without_valid_key_returns_401_or_403() {
-    // H8: real checkout auth coverage under the per-agent model. Three cases:
+    // Real checkout auth coverage under the per-agent model. Three cases:
     // no key -> 401; master key (wrong scope) -> 401/403; another agent's key -> 401/403.
     let (app, master, db) = common::approval_app();
     let _agent_key = ensure_agent_key(&app, &master, "h8-agent").await;
@@ -312,7 +312,7 @@ async fn get_agent_requires_auth() {
 
 #[tokio::test]
 async fn private_decisions_require_master_and_protect_nonce() {
-    // H5 regression: unauthenticated decision reads must not expose full nonces.
+    // Unauthenticated decision reads must not expose full nonces.
     let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "redact-agent").await;
     let intent = common::passkey::approve(&db, "redact-agent", 50000);
@@ -403,7 +403,7 @@ async fn list_agents_rejects_unknown_sort_order() {
 
 #[tokio::test]
 async fn list_agents_requires_auth() {
-    // C2 regression: list must be at least as protected as single-agent reads.
+    // List must be at least as protected as single-agent reads.
     let (app, _) = test_app();
     let resp = app
         .oneshot(
@@ -580,7 +580,7 @@ async fn agent_cap_below_mandate_cap_rejects_checkout() {
         )
         .await
         .unwrap();
-    // C1: PATCH is master-gated; mandates/checkout need the per-agent key.
+    // PATCH is master-gated; mandates/checkout need the per-agent key.
     let agent_key = ensure_agent_key(&app, &master, agent_id).await;
     let intent = common::passkey::approve(&db, agent_id, 5000);
     let id = intent;

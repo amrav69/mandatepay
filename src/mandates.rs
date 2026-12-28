@@ -42,7 +42,7 @@ pub fn canonical_bytes(mandate: &Mandate) -> Result<Vec<u8>, VerifyError> {
     Ok(out)
 }
 
-/// M1: never panic on clock skew. Pre-epoch clocks fail closed to 0 + warn
+/// Never panic on clock skew. Pre-epoch clocks fail closed to 0 + warn
 /// instead of aborting request handlers.
 pub fn unix_now() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -108,7 +108,7 @@ impl Authority {
     }
 }
 
-/// H3: loud fallback. Every ephemeral path warns with the reason so a typo'd
+/// Loud fallback. Every ephemeral path warns with the reason so a typo'd
 /// MANDATEPAY_SEED cannot silently rotate the authority key.
 pub fn load_seed() -> [u8; 32] {
     match std::env::var("MANDATEPAY_SEED") {
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn load_seed_uses_valid_configured_value() {
-        // H3: a well-formed seed must be honored exactly (no silent rotation).
+        // A well-formed seed must be honored exactly (no silent rotation).
         let _lock = ENV_LOCK.lock().unwrap();
         let prev = std::env::var("MANDATEPAY_SEED").ok();
         let raw = [9u8; 32];
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn load_seed_falls_back_loudly_on_garbage() {
-        // H3: garbage seed must not panic and must not return the valid value.
+        // Garbage seed must not panic and must not return the valid value.
         let _lock = ENV_LOCK.lock().unwrap();
         let prev = std::env::var("MANDATEPAY_SEED").ok();
         unsafe { std::env::set_var("MANDATEPAY_SEED", "%%%not-base64%%%") };

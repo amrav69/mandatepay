@@ -34,7 +34,7 @@ struct RazorpayOrderResponse {
     created_at: u64,
 }
 
-/// Failure-injection modes for tests (PORT 4a).
+/// Failure-injection modes for tests.
 /// Never constructed in production; only via [`Gateway::failing_for_tests`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureMode {
@@ -108,7 +108,7 @@ impl Gateway {
                     http,
                 },
                 Err(e) => {
-                    // M3: fail closed to Mock (no money moves) rather than panicking at boot.
+                    // Fail closed to Mock (no money moves) rather than panicking at boot.
                     tracing::error!(error = %e, "reqwest client build failed, falling back to mock gateway");
                     Gateway::Mock
                 }
@@ -162,7 +162,7 @@ impl Gateway {
                         "gateway": "mandatepay"
                     }
                 });
-                // H12: at-most-once relies on the local DB PENDING reservation, NOT on
+                // At-most-once relies on the local DB PENDING reservation, NOT on
                 // this header. Razorpay /v1/orders has no documented Idempotency-Key
                 // support; `receipt` carries the mandate_id for operator correlation.
                 // The header below is tracing-only.

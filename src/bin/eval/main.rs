@@ -58,7 +58,7 @@ fn agent_headers(agent_key: &str) -> reqwest::header::HeaderMap {
     h
 }
 
-/// C1: master -> per-agent key for eval-attacker.
+/// Master -> per-agent key for eval-attacker.
 /// Retries transport-level connection failures briefly (server still binding)
 /// but fails fast on HTTP auth errors, so real 401/403 regressions stay loud.
 async fn ensure_agent_key(
@@ -165,7 +165,7 @@ async fn run_attack(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // M37: surface malformed .env files instead of silently ignoring them.
+    // Surface malformed .env files instead of silently ignoring them.
     if let Err(e) = dotenvy::dotenv() {
         let msg = e.to_string();
         if !msg.contains("not found") && !msg.contains("No such") {
@@ -195,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let http = reqwest::Client::new();
 
-    // C1: eval-attacker per-agent key for all issue/checkout calls.
+    // Eval-attacker per-agent key for all issue/checkout calls.
     let fixtures: Value = serde_json::from_reader(std::fs::File::open("ci-carts.json")?)?;
     let pubkey = fixtures
         .get("agent_pubkey")

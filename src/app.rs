@@ -82,7 +82,7 @@ pub fn parse_allowlist() -> Vec<String> {
 }
 
 pub fn parse_max_cap() -> u64 {
-    // M5: warn on garbage instead of silently falling back to 100000.
+    // Warn on garbage instead of silently falling back to 100000.
     match std::env::var("MANDATEPAY_MAX_CAP") {
         Ok(v) if !v.trim().is_empty() => match v.trim().parse::<u64>() {
             Ok(n) => n,
@@ -479,7 +479,7 @@ pub async fn chain_verify(
     Ok(Json(json!({"chain_valid": ok})))
 }
 
-/// C1: returns flat policy; includes `api_key` plaintext only when newly minted
+/// Returns flat policy; includes `api_key` plaintext only when newly minted
 /// (first touch or legacy migration). Existing keyed agents omit it (unrecoverable).
 pub async fn get_agent(
     State(state): State<Arc<AppState>>,
@@ -518,7 +518,7 @@ pub async fn list_agents(
     // agents default 100 (low-cardinality registry). Both clamp to 1..=200.
     let limit = params.limit.unwrap_or(100).clamp(1, 200);
     let offset = params.offset.unwrap_or(0).max(0);
-    // H1: filter AND sort in SQL before LIMIT/OFFSET so pages reflect the
+    // Filter AND sort in SQL before LIMIT/OFFSET so pages reflect the
     // globally-sorted filtered set (sort-after-paginate returned wrong pages).
     // Unknown sort/order are 400, not silent defaults (typos must not look fine).
     let sort = params.sort.as_deref().unwrap_or("agent_id");
@@ -580,7 +580,7 @@ pub async fn update_agent(
             "velocity_window_secs must be positive".into(),
         ));
     }
-    // C3: reject wrap-around values at the HTTP layer too (store re-checks).
+    // Reject wrap-around values at the HTTP layer too (store re-checks).
     if let Some(v) = req.velocity_window_secs
         && v > i64::MAX as u64
     {
@@ -704,7 +704,7 @@ pub async fn create_agent(
             "velocity_window_secs must be positive".into(),
         ));
     }
-    // C3: reject wrap-around values at the HTTP layer too (store re-checks).
+    // Reject wrap-around values at the HTTP layer too (store re-checks).
     if let Some(v) = req.velocity_window_secs
         && v > i64::MAX as u64
     {
@@ -756,7 +756,7 @@ pub async fn create_agent(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::Internal("just inserted agent not found".into()))?;
     let mut v = serde_json::to_value(&policy).map_err(|e| AppError::Internal(e.to_string()))?;
-    // C1: return per-agent key once. Admin must distribute it to the agent.
+    // Return per-agent key once. Admin must distribute it to the agent.
     if let Some(k) = new_key {
         v["api_key"] = serde_json::Value::String(k);
         v["api_key_warning"] = serde_json::Value::String("store this key; it is shown once".into());
@@ -764,7 +764,7 @@ pub async fn create_agent(
     Ok(Json(v))
 }
 
-/// C1: rotate an agent's key (master-gated). Returns new plaintext once.
+/// Rotate an agent's key (master-gated). Returns new plaintext once.
 pub async fn rotate_agent_key(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1339,7 +1339,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Build the API with explicit, server-only WebAuthn registration settings.
 pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConfig) -> Router {
     // Agent routes resolve the owner from the key inside each handler.
-    // C2: agent list requires the master key, matching single-agent reads.
+    // Agent list requires the master key, matching single-agent reads.
     let master_protected = Router::new()
         .route("/v1/decisions", get(list_decisions))
         .route("/v1/decisions/{id}", get(get_decision))

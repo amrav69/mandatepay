@@ -183,7 +183,7 @@ fn mandate_lifetime_cap_enforced_at_verification() {
 
 #[test]
 fn stateless_validator_agrees_with_evaluate_without_consuming_nonce() {
-    // H11 regression: the idempotency early-cache must apply the same verdict
+    // Stateless validation must return the same verdict
     // as policy evaluation. validate_stateless has no DB side effect, so it
     // must agree with evaluate on every rejection and be repeatable.
     use mandatepay::policy::validate_stateless;
@@ -325,7 +325,7 @@ fn new_token_is_url_safe_no_pad() {
 
 #[test]
 fn velocity_rejection_rolls_back_nonce_so_mandate_is_retryable() {
-    // Regression for nonce not rolled back on velocity rejection (app.rs L264).
+    // Regression for nonce not rolled back on velocity rejection.
     // Policy: velocity is a rate limit, not a mandate validity failure, so a
     // velocity-rejected mandate must remain retryable after the window or after
     // we explicitly rollback. The fix in app.rs rolls back nonce when velocity
@@ -420,7 +420,7 @@ fn gateway_failure_rollback_makes_nonce_retryable() {
 
 #[test]
 fn issued_at_future_leeway_rejects_large_skew_but_allows_small() {
-    // M2: 60s leeway for clock skew, beyond that reject as future-dated
+    // 60s leeway for clock skew, beyond that reject as future-dated
     let auth = Authority::from_seed([7u8; 32]);
     let (_dir, db) = test_db();
     let allow = allowlist();

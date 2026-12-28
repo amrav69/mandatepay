@@ -2,7 +2,7 @@
 name = "mandatepay"
 version = "0.1.0"
 edition = "2024"
-# C5: floor for let-chains (stabilized 1.88) and locked deps (rusqlite 0.41 / validator / darling / icu require 1.89).
+# Floor for let-chains (stabilized 1.88) and locked deps (rusqlite 0.41 / validator / darling / icu require 1.89).
 rust-version = "1.89"
 default-run = "mandatepay"
 license = "MIT"

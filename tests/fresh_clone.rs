@@ -46,7 +46,7 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // C1: create the agent with the master key, then mint with its per-agent key.
+    // Create the agent with the master key, then mint with its per-agent key.
     let resp = app
         .clone()
         .oneshot(
