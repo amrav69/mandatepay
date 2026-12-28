@@ -8,40 +8,11 @@ use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
 #[tokio::test]
-async fn issue_and_checkout_allow() {
-    let (app, master) = test_app();
+async fn approved_intent_checkout_allow() {
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "agent-1").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "agent-1",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, "agent-1", 50000);
+    let id = intent.intent_id;
     let resp = app
         .oneshot(
             Request::builder()
@@ -51,8 +22,7 @@ async fn issue_and_checkout_allow() {
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
                     json!({
-                        "mandate": mandate,
-                        "signature": sig,
+                        "intent_id": id,
                         "amount_minor": 10000
                     })
                     .to_string(),
@@ -72,107 +42,20 @@ async fn issue_and_checkout_allow() {
 }
 
 #[tokio::test]
-async fn issue_rejects_invalid_ttl_and_currency() {
-    let (app, master) = test_app();
-    let agent_key = ensure_agent_key(&app, &master, "a").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "a",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 0
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "a",
-                        "merchant_id": "merchant-001",
-                        "currency": "USD",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn issue_rejects_whitespace_ids_after_trim() {
-    // H4 regression: whitespace-only ids pass length(min=1) but trim to empty.
-    let (app, master) = test_app();
-    let agent_key = ensure_agent_key(&app, &master, "ws-agent").await;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "ws-agent",
-                        "merchant_id": "   ",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn master_key_cannot_issue_or_checkout() {
+async fn master_key_cannot_create_intent_or_checkout() {
     // C1 regression: master/admin key authorizes /v1/agents* only.
-    let (app, master) = test_app();
-    let agent_key = ensure_agent_key(&app, &master, "agent-master-probe").await;
+    let (app, master, db) = common::approval_app();
+    let _agent_key = ensure_agent_key(&app, &master, "agent-master-probe").await;
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/mandates")
+                .uri("/v1/intents")
                 .header("content-type", "application/json")
                 .header("x-api-key", &master)
                 .body(Body::from(
-                    json!({
-                        "agent_id": "agent-master-probe",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
+                    json!(common::passkey::terms("ignored", 1000)).to_string(),
                 ))
                 .unwrap(),
         )
@@ -180,40 +63,11 @@ async fn master_key_cannot_issue_or_checkout() {
         .unwrap();
     assert!(
         resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN,
-        "/v1/mandates with master key must be 401/403, got {}",
+        "/v1/intents with master key must be 401/403, got {}",
         resp.status()
     );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "agent-master-probe",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 5000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, "agent-master-probe", 5000);
+    let id = intent.intent_id;
     let resp = app
         .oneshot(
             Request::builder()
@@ -222,7 +76,7 @@ async fn master_key_cannot_issue_or_checkout() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &master)
                 .body(Body::from(
-                    json!({"mandate": mandate, "signature": sig, "amount_minor": 100}).to_string(),
+                    json!({"intent_id": id, "amount_minor": 100}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -238,25 +92,17 @@ async fn master_key_cannot_issue_or_checkout() {
 #[tokio::test]
 async fn agent_key_for_wrong_agent_rejected() {
     // C1 regression: key for agent A cannot mint/spend as agent B.
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let key_a = ensure_agent_key(&app, &master, "agent-wrong-a").await;
     let _ = ensure_agent_key(&app, &master, "agent-wrong-b").await;
+    let id = common::passkey::approve(&db, "agent-wrong-b", 1000).intent_id;
     let resp = app
         .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
+            Request::post("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &key_a)
                 .body(Body::from(
-                    json!({
-                        "agent_id": "agent-wrong-b",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
+                    json!({"intent_id":id,"amount_minor":100}).to_string(),
                 ))
                 .unwrap(),
         )

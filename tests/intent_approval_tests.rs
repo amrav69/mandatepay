@@ -171,3 +171,162 @@ async fn approval_page_is_available_only_while_pending() {
     assert_eq!(post(&app, assertion()).await, 200);
     assert_eq!(call(&app, "/approve/int_test", "", None).await.0, 400);
 }
+
+#[tokio::test]
+async fn server_signing_route_is_gone_and_legacy_checkout_is_rejected() {
+    let (app, _, key, _) = setup().await;
+    assert_eq!(
+        call(&app, "/v1/mandates", &key, Some(json!({}))).await.0,
+        404
+    );
+    assert_eq!(
+        call(
+            &app,
+            "/v1/checkout",
+            &key,
+            Some(json!({"mandate":{},"signature":"legacy","amount_minor":100}))
+        )
+        .await
+        .0,
+        422
+    );
+}
+
+#[tokio::test]
+async fn checkout_from_creation_through_passkey_approval_and_retry() {
+    let (app, master, db) = common::approval_app();
+    let key = common::ensure_agent_key(&app, &master, "buyer").await;
+    let (code, created) = call(
+        &app,
+        "/v1/intents",
+        &key,
+        Some(json!(common::passkey::terms("ignored", 5000))),
+    )
+    .await;
+    assert_eq!(code, 201);
+    let id = created["intent_id"].as_str().unwrap();
+    let body = json!({"intent_id":id,"amount_minor":100});
+    assert_eq!(
+        call(&app, "/v1/checkout", &key, Some(body.clone())).await.0,
+        400
+    );
+    let row = db.get_intent(id, unix_now()).unwrap();
+    assert_eq!(
+        call(
+            &app,
+            &format!("/approve/{id}"),
+            "",
+            Some(common::passkey::assertion(&row.hash))
+        )
+        .await
+        .0,
+        200
+    );
+    let other = common::ensure_agent_key(&app, &master, "other").await;
+    assert_eq!(
+        call(&app, "/v1/checkout", &other, Some(body.clone()))
+            .await
+            .0,
+        403
+    );
+    let (code, first) = call(&app, "/v1/checkout", &key, Some(body.clone())).await;
+    assert_eq!(code, 200);
+    assert_eq!(first["decision"], "ALLOW");
+    assert!(first["order_id"].is_string());
+    let (_, again) = call(&app, "/v1/checkout", &key, Some(body)).await;
+    assert_eq!(first["order_id"], again["order_id"]);
+}
+
+#[tokio::test]
+async fn rejected_intent_cannot_reach_gateway() {
+    let (app, db, key) = pending().await;
+    assert_eq!(post(&app, json!({"reject":true})).await, 200);
+    assert_eq!(
+        call(
+            &app,
+            "/v1/checkout",
+            &key,
+            Some(json!({"intent_id":"int_test","amount_minor":100}))
+        )
+        .await
+        .0,
+        400
+    );
+    assert!(db.get_order_status("int_test").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn approved_but_expired_intent_is_rejected() {
+    let (app, master, db) = common::approval_app();
+    let key = common::ensure_agent_key(&app, &master, "buyer").await;
+    let now = unix_now() - 300;
+    let mut i = common::passkey::terms("old", 1000);
+    i.issued_at = now;
+    i.expires_at = now + 60;
+    db.create_intent("buyer", &i, now).unwrap();
+    let row = db.get_intent("old", now).unwrap();
+    use base64::Engine as _;
+    let proof = mandate_core::PrincipalApproval {
+        principal_id: i.principal_id,
+        signature: base64::engine::general_purpose::STANDARD
+            .encode(common::passkey::assertion(&row.hash).to_string()),
+    };
+    assert!(db.decide_intent(&row, Some(&serde_json::to_string(&proof).unwrap()), now));
+    assert_eq!(
+        call(
+            &app,
+            "/v1/checkout",
+            &key,
+            Some(json!({"intent_id":"old","amount_minor":100}))
+        )
+        .await
+        .0,
+        400
+    );
+    assert!(db.get_order_status("old").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cached_checkout_reverifies_proof_and_rejects_missing_or_swapped_assertions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let master = common::random_test_key();
+    let app = common::fixture_router(Arc::new(AppState {
+        authority: Authority::from_seed([7; 32]),
+        db: db.clone(),
+        gateway: Gateway::Mock,
+        api_key: master.clone(),
+        max_mandate_cap: 100000,
+    }));
+    let key = common::ensure_agent_key(&app, &master, "buyer").await;
+    let first = common::passkey::approve(&db, "buyer", 1000);
+    let other = common::passkey::approve(&db, "buyer", 1000);
+    let body = json!({"intent_id":first.intent_id,"amount_minor":100});
+    assert_eq!(
+        call(&app, "/v1/checkout", &key, Some(body.clone())).await.1["decision"],
+        "ALLOW"
+    );
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let swapped: String = conn
+        .query_row(
+            "SELECT assertion_json FROM intents WHERE id=?1",
+            [other.intent_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for proof in [Some(swapped), None, Some("garbage".to_string())] {
+        assert_eq!(
+            conn.execute(
+                "UPDATE intents SET assertion_json=?1 WHERE id=?2",
+                rusqlite::params![proof, first.intent_id]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            call(&app, "/v1/checkout", &key, Some(body.clone())).await.0,
+            400
+        );
+    }
+}

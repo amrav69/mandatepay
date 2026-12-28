@@ -89,39 +89,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("======================================================================");
 
-    let issued: Value = http
-        .post(format!("{server}/v1/mandates"))
-        .headers(agent_headers(&agent_key))
-        .json(&json!({
-            "agent_id": "chaos-agent",
-            "merchant_id": "merchant-001",
-            "currency": "INR",
-            "max_amount_minor": 50000,
-            "ttl_secs": 600
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let mandate = issued["mandate"].clone();
-    let sig = issued["signature"].as_str().unwrap().to_string();
-    println!(" minted {}", mandate["mandate_id"]);
-
+    let intent_id = env_or("CHAOS_INTENT_ID", "chaos");
     let mut handles = Vec::new();
     for i in 0..10 {
         let h = http.clone();
         let s = server.clone();
-        let m = mandate.clone();
-        let sig_c = sig.clone();
+        let id = intent_id.clone();
         let ak = agent_key.clone();
         handles.push(tokio::spawn(async move {
             let resp: Value = h
                 .post(format!("{s}/v1/checkout"))
                 .headers(agent_headers(&ak))
                 .json(&json!({
-                    "mandate": m,
-                    "signature": sig_c,
+                    "intent_id":id,
                     "amount_minor": 10000
                 }))
                 .send()

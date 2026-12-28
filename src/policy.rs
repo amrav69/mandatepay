@@ -23,6 +23,18 @@ pub fn validate_stateless(
     amount_minor: u64,
     allowed_merchants: &[String],
 ) -> Decision {
+    if authority.verify(mandate, signature_b64).is_err() {
+        return reject("invalid signature");
+    }
+    validate_terms(mandate, amount_minor, allowed_merchants)
+}
+
+/// Shared policy for authenticated checkout terms.
+pub(crate) fn validate_terms(
+    mandate: &Mandate,
+    amount_minor: u64,
+    allowed_merchants: &[String],
+) -> Decision {
     if mandate.version != 1 {
         return reject("unsupported mandate version");
     }
@@ -52,10 +64,6 @@ pub fn validate_stateless(
     }
     if unix_now() >= mandate.expires_at {
         return reject("mandate expired");
-    }
-
-    if authority.verify(mandate, signature_b64).is_err() {
-        return reject("invalid signature");
     }
 
     if !allowed_merchants.iter().any(|m| m == &mandate.merchant_id) {
@@ -94,6 +102,11 @@ pub fn evaluate(
         return Decision::Reject { reason };
     }
 
+    claim(mandate, db)
+}
+
+/// Consume a nonce only after authentication and policy checks.
+pub(crate) fn claim(mandate: &Mandate, db: &Db) -> Decision {
     match db.try_claim_nonce(&mandate.nonce) {
         Ok(true) => {}
         Ok(false) => return reject("nonce already consumed: possible replay"),
