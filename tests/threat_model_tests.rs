@@ -58,7 +58,9 @@ async fn rotation_revokes_stolen_agent_key() {
 async fn read_only_database_digest_cannot_authorize_checkout() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("orders.sqlite");
-    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let db = Db::open(path.to_str().unwrap())
+        .unwrap()
+        .with_fixed_velocity_time(common::VELOCITY_TIME);
     let master = common::random_test_key();
     let app = common::fixture_router(Arc::new(AppState {
         db: db.clone(),

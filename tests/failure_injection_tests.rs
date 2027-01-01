@@ -22,7 +22,9 @@ fn failing_app(mode: FailureMode) -> (axum::Router, Arc<AppState>, String) {
     getrandom::fill(&mut raw).expect("os randomness unavailable");
     let api_key = B64.encode(raw);
     let authority = Authority::from_seed([7u8; 32]);
-    let db = Db::open(":memory:").expect("in-memory db");
+    let db = Db::open(":memory:")
+        .expect("in-memory db")
+        .with_fixed_velocity_time(common::VELOCITY_TIME);
     let state = Arc::new(AppState {
         authority,
         db,

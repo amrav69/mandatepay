@@ -187,3 +187,48 @@ fn concurrent_same_nonce_single_claim_at_db_level() {
         .count();
     assert_eq!(trues, 1, "exactly one thread must reserve the mandate");
 }
+
+#[tokio::test]
+async fn checkout_limit_resets_at_the_exact_minute_without_consuming_rejected_cart() {
+    use mandatepay::{app::AppState, gateway::Gateway, mandates::Authority};
+    use std::sync::Arc;
+
+    let (before, master, db) = common::approval_app();
+    let agent = "boundary";
+    let key = ensure_agent_key(&before, &master, agent).await;
+    db.update_agent(agent, None, Some(1), Some(60), None)
+        .unwrap();
+    let first = common::passkey::approve(&db, agent, 50000);
+    let second = common::passkey::approve(&db, agent, 50000);
+    let third = common::passkey::approve(&db, agent, 50000);
+
+    // Two handles share one ledger, one second apart. Creating the second
+    // must leave the first clock unchanged, even when requests interleave.
+    let next = db.clone().with_fixed_velocity_time(180);
+    let after = common::enrolled_router(Arc::new(AppState {
+        db: next.clone(),
+        authority: Authority::from_seed([7; 32]),
+        gateway: Gateway::Mock,
+        api_key: master,
+        max_mandate_cap: 100_000,
+    }));
+    assert_eq!(
+        post_checkout(&before, &key, &first).await["decision"],
+        "ALLOW"
+    );
+    let denied = post_checkout(&before, &key, &second).await;
+    assert_eq!(denied["decision"], "REJECT");
+    assert_eq!(denied["reason"], "velocity limit exceeded");
+    assert_eq!(db.velocity_count(agent).unwrap(), 1);
+    assert_eq!(next.velocity_count(agent).unwrap(), 0);
+    assert_eq!(
+        post_checkout(&after, &key, &second).await["decision"],
+        "ALLOW"
+    );
+    assert_eq!(
+        post_checkout(&after, &key, &third).await["reason"],
+        "velocity limit exceeded"
+    );
+    assert_eq!(db.velocity_count_at(agent, 120).unwrap(), 1);
+    assert_eq!(db.velocity_count_at(agent, 180).unwrap(), 1);
+}

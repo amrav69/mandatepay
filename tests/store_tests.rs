@@ -2,7 +2,7 @@ use mandatepay::store::{Db, NONCE_RETENTION_SECS, VELOCITY_RETENTION_SECS};
 
 #[test]
 fn agent_crud_and_velocity() {
-    let db = Db::open(":memory:").unwrap();
+    let db = Db::open(":memory:").unwrap().with_fixed_velocity_time(179);
 
     let (p1, _k1) = db.get_or_create_agent("test-agent").unwrap();
     assert_eq!(p1.agent_id, "test-agent");
@@ -406,7 +406,7 @@ fn m4_u32_and_u64_bounds_checked_no_wrap() {
 #[test]
 fn velocity_success_increments_count() {
     // A successful velocity check must visibly consume one budget slot.
-    let db = Db::open(":memory:").unwrap();
+    let db = Db::open(":memory:").unwrap().with_fixed_velocity_time(179);
     db.update_agent("port2-success", Some(50_000), Some(5), Some(60), None)
         .unwrap();
     assert_eq!(db.velocity_count("port2-success").unwrap(), 0);
@@ -420,7 +420,7 @@ fn velocity_success_increments_count() {
 fn velocity_gateway_failure_refund_leaves_count_unchanged() {
     // A request that charged velocity but never placed an order (gateway
     // failure) must get its slot back: two checks minus one refund == one check.
-    let db = Db::open(":memory:").unwrap();
+    let db = Db::open(":memory:").unwrap().with_fixed_velocity_time(179);
     db.update_agent("port2-failure", Some(50_000), Some(5), Some(60), None)
         .unwrap();
     let w1 = db.check_velocity("port2-failure").unwrap().window_start;
@@ -439,7 +439,7 @@ fn velocity_gateway_failure_refund_leaves_count_unchanged() {
 fn velocity_double_refund_at_zero_stays_zero() {
     // Refunding an empty window must saturate at zero: never negative, no
     // error, and the limit must still enforce afterwards.
-    let db = Db::open(":memory:").unwrap();
+    let db = Db::open(":memory:").unwrap().with_fixed_velocity_time(179);
     db.update_agent("port2-saturate", Some(50_000), Some(5), Some(60), None)
         .unwrap();
     assert_eq!(db.velocity_count("port2-saturate").unwrap(), 0);
@@ -466,7 +466,7 @@ fn velocity_concurrent_check_refund_storm_never_exceeds_limit() {
     // Racing admissions must respect the limit even with refunds interleaved:
     // refunds only lower the counter, they never create extra admissions.
     use std::sync::Arc;
-    let db = Arc::new(Db::open(":memory:").unwrap());
+    let db = Arc::new(Db::open(":memory:").unwrap().with_fixed_velocity_time(179));
     db.update_agent("port2-storm", Some(50_000), Some(5), Some(60), None)
         .unwrap();
     let mut handles = Vec::new();
