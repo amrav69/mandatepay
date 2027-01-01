@@ -8,30 +8,72 @@ A human approves a spending limit with a passkey. The agent signs each cart with
 
 ## Quick start
 
-1. Set `MANDATEPAY_API_KEY` to a private random master key in the server environment. Run `cargo run --bin mandatepay`. Leave Razorpay credentials unset for mock orders.
-2. Open [the dashboard](http://localhost:8080/) on the server origin. Enter the master key and select **Unlock**. Select **Lock** to clear the key and dashboard data. Reloading locks the page. Never paste the key into a third-party site or a URL.
-3. Register a passkey as described below. For the demo agent, set `MANDATEPAY_PRINCIPAL_ID` and an agent-only `MANDATEPAY_AGENT_SEED` (32 random bytes encoded as standard base64). Keep the same signing seed for that agent. The demo CLI also uses the master key for agent setup, so run it only in a trusted environment.
-4. Run `cargo run --bin agent` in an interactive terminal. Open the approval link and check the merchant, limits and expiry. The demo uses a fallback proposal without `LLM_API_KEY`.
+Use Rust stable and two PowerShell 7 terminals in a clean checkout. Leave
+Razorpay, Telegram and LLM credentials unset, including in `.env`. The demo
+will propose wired earphones for INR 300 and create a mock order.
+
+### 1. Start the server
+
+Save two distinct random secrets in a password manager for administration
+and enrollment. Enter them at the masked prompts in the server terminal.
+Keep the enrollment key out of `.env` and the agent process.
+
+```powershell
+$env:MANDATEPAY_API_KEY = Read-Host -MaskInput "Master key"
+$env:MANDATEPAY_ENROLL_KEY = Read-Host -MaskInput "Enrollment key"
+cargo run --bin mandatepay
+```
+
+For a **phone**, first route a trusted HTTPS hostname to the server on
+`127.0.0.1:8080` through a reverse proxy. Set `RP_ID` to that hostname and
+`ORIGIN` to its exact HTTPS origin without a trailing slash in the server
+terminal before starting it. Use that same site for registration and approval.
+For a **single computer**, use the defaults and open both pages on
+`http://localhost:8080`. A phone's localhost points to the phone itself.
+
+### 2. Register a passkey
+
+Open `/register` on the phone at your HTTPS origin or use the
+[local registration page](http://localhost:8080/register) on the computer.
+Enter the enrollment key and principal ID `demo-buyer`. Select **Register
+passkey**, confirm on the device and check for HTTP 201. A blank enrollment
+key disables registration. The server refuses matching master and enrollment keys.
+
+### 3. Ask the agent to create an intent
+
+In the second terminal, generate a signing seed **once** for this demo agent.
+Save it privately for reuse with the same agent ID. The demo CLI uses the
+master key to provision the agent and can rotate its API key. Run it only
+on a trusted machine with a dedicated demo agent.
+
+```powershell
+$env:AGENT_ID = "demo-earphones"
+$env:MANDATEPAY_PRINCIPAL_ID = "demo-buyer"
+$env:MANDATEPAY_API_KEY = Read-Host -MaskInput "Master key"
+$env:MANDATEPAY_AGENT_SEED = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+cargo run --bin agent
+```
+
+### 4. Approve and check out
+
+Keep the agent terminal interactive. It displays a private approval link
+only on a terminal. Open it on the registered device within ten minutes.
+Check `merchant-001`, the INR 300 per-order and total limits, and expiry.
+Choose **Approve with passkey** and confirm. The agent polls for approval,
+signs the cart and submits checkout automatically. Look for `ALLOW`, the
+mock gateway and an order ID. Choosing **Reject** stops the agent before
+checkout. An order ID confirms order creation only.
 
 ## Dashboard access
 
-Supply the master key in the `X-API-Key` header for `GET /v1/decisions`, individual decision reads and verification, `/v1/agents`, individual agent reads, `/v1/stats`, `/v1/metrics` and `/v1/chain/verify`. Missing, invalid and per-agent keys receive HTTP 401. `/health` and the dashboard shell remain public. Serve the dashboard and API together over HTTPS outside localhost.
+Open [the local dashboard](http://localhost:8080/) or your HTTPS origin.
+Enter the master key and select **Unlock**. **Lock** clears the key and
+displayed data. Reloading locks the page. Keep keys out of URLs.
 
-### Register a passkey
-
-1. Generate a separate random enrollment key in a password manager. In a dedicated PowerShell 7 server window, run the following and paste it at the masked prompt.
-
-   ```powershell
-   $env:MANDATEPAY_ENROLL_KEY = Read-Host -MaskInput "Enrollment key"
-   try { cargo run --bin mandatepay } finally { Remove-Item Env:MANDATEPAY_ENROLL_KEY }
-   ```
-
-2. Open [the registration page](http://localhost:8080/register) in Chrome. Use `localhost` with the default `RP_ID=localhost` and `ORIGIN=http://localhost:8080`. For a deployed site, configure the hostname and exact HTTPS origin.
-3. Enter the enrollment key and your principal ID. Select **Register passkey** and confirm on your device. HTTP 201 means the server stored the public key.
-
-`GET /register` serves a public form. Both registration POSTs require the enrollment key in a header. An unset or blank key disables enrollment (403). A missing or wrong request key returns 401 when enabled. The server refuses to start if the enrollment and master keys match.
-
-Keep this key out of `.env` and agent processes. The server reads it before loading `.env`. Docker Compose can also interpolate values from `.env`, so supply the key only in the shell that starts the server.
+Supply the master key in `X-API-Key` for decision reads and verification,
+agent list and detail reads, `/v1/stats`, `/v1/metrics` and `/v1/chain/verify`.
+Missing, invalid and per-agent keys receive HTTP 401. `/health` and the
+dashboard shell remain public.
 
 ## Repo layout
 
