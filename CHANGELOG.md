@@ -5,21 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased (branch `v0.2`)
+## [0.2.0]
 
 ### Why v0.2
-In v0.1 the agent requested its own mandate with its own API key, and the server signed it. No human ever approved a spend, so a stolen agent key could create and spend mandates up to the server cap. Rate limits counted requests, not rupees, and mandates were not tied to what was being bought.
 
-v0.2 moves the pen to the human:
-- **IntentMandate**: the agent drafts it and the human approves it (a passkey in phase 2). It sets the merchants, a per-order cap, a total rupee budget and an expiry. The server holds only the human's public key, so it cannot approve anything.
-- **CartMandate**: the exact items and total, signed by the agent's own key and linked to the approved intent by its hash.
-- `verify_checkout()` in `crates/mandate-core` is one pure function, with 21 tests covering one attack each.
+In v0.1 the server could sign a mandate for the agent that requested it.
+In v0.2 a human approves the exact intent with a passkey. The intent binds
+the agent's signing key, merchants, per-order cap, total budget and expiry.
+The agent signs each itemized cart and links it to that intent. Checkout
+reserves spend, order ID, nonce and rate-limit slot in one SQLite transaction
+so concurrent orders cannot exceed the approved budget.
+
+### Breaking changes
+
+- `POST /v1/mandates` has been removed. Register a passkey at `/register`,
+  bind the agent's Ed25519 public key and use `POST /v1/intents`. Wait for
+  approval before submitting `intent_id`, `cart` and `cart_signature` to
+  `POST /v1/checkout` with the agent API key.
+- Replaying a used cart nonce is rejected. Check the original order before
+  retrying with a fresh signed cart.
+- Private decision, agent, stats, metrics and chain verification reads require
+  the master key in `X-API-Key`. The dashboard starts locked. Health checks
+  remain public. Agents use their own key to poll their intents.
 
 ### Added
-- `crates/mandate-core`: intent and cart mandate types, domain-separated JCS hashing, the `ApprovalVerifier` trait, and an Ed25519 principal verifier. The WebAuthn verifier lands in phase 2.
 
-### Not yet changed
-- The server (`src/`) still runs the v0.1 flow. It moves onto mandate-core in phase 3.
+- Phone approval and rejection pages, optional Telegram link delivery and a
+  separate enrollment key for passkey registration.
+- A [threat model](THREAT_MODEL.md) linking seven attacker scenarios to tests.
 
 ## [0.1.2] - 2026-08-31 (Razorpay AI Buildathon submission)
 

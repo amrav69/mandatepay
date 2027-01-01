@@ -1,6 +1,6 @@
 [package]
 name = "mandatepay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # Floor for let-chains (stabilized 1.88) and locked deps (rusqlite 0.41 / validator / darling / icu require 1.89).
 rust-version = "1.89"
