@@ -6,6 +6,9 @@ A human approves a spending limit with a passkey. The agent signs each cart with
 
 [![CI](https://github.com/amrav69/mandatepay/actions/workflows/ci.yml/badge.svg)](https://github.com/amrav69/mandatepay/actions/workflows/ci.yml) [![Rust](https://img.shields.io/badge/rust-stable-CE422B?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) ![Ed25519](https://img.shields.io/badge/crypto-Ed25519-00D9FF?style=flat) ![SQLite](https://img.shields.io/badge/store-SQLite-003B57?style=flat&logo=sqlite&logoColor=white) ![Razorpay](https://img.shields.io/badge/gateway-Razorpay-02042B?style=flat)
 
+**[Watch the two-minute v0.2.0 demo](https://github.com/amrav69/mandatepay/releases/download/v0.2.0/MandatePay-v0.2.0-demo.mp4)** (MP4)
+Chrome mobile simulation with a virtual passkey and mock orders.
+
 ## Quick start
 
 Use Rust stable and two PowerShell 7 terminals in a clean checkout. Leave
