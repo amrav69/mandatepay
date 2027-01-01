@@ -334,6 +334,7 @@ fn velocity_rejection_rolls_back_nonce_so_mandate_is_retryable() {
     let (_dir, db) = test_db();
     let auth = Authority::from_seed([11u8; 32]);
     let allow = allowlist();
+    let db = db.with_fixed_velocity_time(179);
     // Configure agent with velocity_limit=1
     db.update_agent("vel-rollback-agent", Some(50000), Some(1), Some(60), None)
         .unwrap();

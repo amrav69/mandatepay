@@ -22,8 +22,16 @@ pub fn test_app() -> (axum::Router, String) {
     (app, key)
 }
 
+/// Last second of a 60-second window. Only the rate limiter uses this time.
+pub const VELOCITY_TIME: u64 = 179;
+
 pub fn fixture_router(state: Arc<AppState>) -> axum::Router {
     passkey::register(&state.db);
+    enrolled_router(state)
+}
+
+/// Build another router for a ledger that already has a registered passkey.
+pub fn enrolled_router(state: Arc<AppState>) -> axum::Router {
     build_router_with_enrollment(
         state,
         EnrollmentConfig {
@@ -39,7 +47,9 @@ pub fn approval_app() -> (axum::Router, String, Db) {
     // ensure_agent_key() below; master does NOT authorize mandates/checkout.
     let api_key = random_test_key();
     let authority = Authority::from_seed([7u8; 32]);
-    let db = Db::open(":memory:").expect("in-memory db");
+    let db = Db::open(":memory:")
+        .expect("in-memory db")
+        .with_fixed_velocity_time(VELOCITY_TIME);
     let gateway = Gateway::Mock;
     let state = Arc::new(AppState {
         authority,

@@ -68,7 +68,7 @@ pub struct VelocityOutcome {
 /// The SQLite store. Cloning shares one connection behind a mutex, so a test
 /// can seed rows directly while the router serves the same database.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db(Arc<Mutex<Connection>>, Option<u64>);
 
 // Helpers for safe i64 -> u32/u64 conversion with explicit bounds check (no silent wrap)
 fn checked_u32(v: i64, col: usize, field: &str) -> rusqlite::Result<u32> {
@@ -325,7 +325,7 @@ impl Db {
         {
             return Ok(Some("nonce already consumed"));
         }
-        let velocity = Self::charge_velocity(&tx, &row.agent_id, now)?;
+        let velocity = Self::charge_velocity(&tx, &row.agent_id, self.1.unwrap_or(now))?;
         if !velocity.allowed {
             return Ok(Some("velocity limit exceeded"));
         }
@@ -517,6 +517,14 @@ impl Db {
         Ok(false)
     }
 
+    /// Pin only the rate-limit clock on this handle and its future clones.
+    /// Tests can share a ledger across windows without changing approval expiry,
+    /// nonce timestamps or the clock on other handles to the same database.
+    #[must_use]
+    pub fn with_fixed_velocity_time(self, seconds: u64) -> Self {
+        Self(self.0, Some(seconds))
+    }
+
     pub fn open(path: &str) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
@@ -633,7 +641,7 @@ impl Db {
         if version < 3 {
             conn.execute_batch("PRAGMA user_version = 3")?;
         }
-        Ok(Db(Arc::new(Mutex::new(conn))))
+        Ok(Db(Arc::new(Mutex::new(conn)), None))
     }
 
     pub fn record_decision(
@@ -1089,7 +1097,7 @@ impl Db {
     /// and pass it back to `refund_velocity` so a rollover between charge and
     /// refund cannot refund the wrong window.
     pub fn check_velocity(&self, agent_id: &str) -> rusqlite::Result<VelocityOutcome> {
-        self.check_velocity_at(agent_id, unix_now())
+        self.check_velocity_at(agent_id, self.1.unwrap_or_else(unix_now))
     }
 
     /// Test/clock-injection variant: charge `agent_id` at `now` instead of
@@ -1168,7 +1176,7 @@ impl Db {
         if window_secs_u64 > MAX_VELOCITY_WINDOW_SECS {
             return Ok(0);
         }
-        let now = unix_now();
+        let now = self.1.unwrap_or_else(unix_now);
         let window_start = now - (now % window_secs_u64);
         drop(conn);
         self.velocity_count_at(agent_id, window_start)
