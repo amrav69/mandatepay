@@ -33,7 +33,17 @@ impl IntoResponse for AppError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        tracing::error!(error_code = %status.as_u16(), message = %self, "request error");
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        tracing::error!(error_code = %status.as_u16(), "request error");
+        let message = match self {
+            Self::Internal(_) => "internal error".to_owned(),
+            Self::NotFound(_) => "not found".to_owned(),
+            Self::BadRequest(ref msg)
+                if msg != "approval rejected" && msg != "registration rejected" =>
+            {
+                "request rejected".to_owned()
+            }
+            _ => self.to_string(),
+        };
+        (status, Json(json!({ "error": message }))).into_response()
     }
 }

@@ -71,7 +71,8 @@ pub fn verify_registration(
         return Err(Reject::Approval);
     }
 
-    VerifyingKey::from_public_key_der(&public_key_spki).map_err(|_| Reject::Approval)?;
+    let key = VerifyingKey::from_public_key_der(&public_key_spki).map_err(|_| Reject::Approval)?;
+    check_embedded_key(&auth[id_end..], flags, &key)?;
 
     Ok(PasskeyPrincipal {
         principal_id: input.principal_id.clone(),
@@ -80,4 +81,36 @@ pub fn verify_registration(
         rp_id: rp_id.to_string(),
         origin: origin.to_string(),
     })
+}
+
+/// Match the canonical WebAuthn ES256 COSE_Key to the browser's decoded SPKI.
+/// EC2 (1:2), ES256 (3:-7), P-256 (-1:1), then 32-byte X and Y coordinates.
+fn check_embedded_key(data: &[u8], flags: u8, key: &VerifyingKey) -> Result<(), Reject> {
+    let point = key.to_sec1_point(false);
+    let mut expected = vec![0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32];
+    expected.extend_from_slice(point.x().ok_or(Reject::Approval)?);
+    expected.extend_from_slice(&[0x22, 0x58, 32]);
+    expected.extend_from_slice(point.y().ok_or(Reject::Approval)?);
+    let mut rest = data
+        .strip_prefix(expected.as_slice())
+        .ok_or(Reject::Approval)?;
+    if flags & 0x80 != 0 {
+        // ED permits one authenticator extension map after the key.
+        if rest.len() > 4096 {
+            return Err(Reject::Approval);
+        }
+        let extensions: ciborium::Value =
+            ciborium::from_reader(&mut rest).map_err(|_| Reject::Approval)?;
+        let entries = extensions.as_map().ok_or(Reject::Approval)?;
+        let mut names = std::collections::BTreeSet::new();
+        for (name, _) in entries {
+            if !names.insert(name.as_text().ok_or(Reject::Approval)?) {
+                return Err(Reject::Approval);
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Reject::Approval);
+    }
+    Ok(())
 }

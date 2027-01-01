@@ -4,6 +4,7 @@
 
 | Version | Supported |
 |---------|-----------|
+| 0.2.x   | Yes        |
 | 0.1.x   | ✅ Yes    |
 
 ## Reporting a Vulnerability
@@ -12,7 +13,7 @@
 
 If you discover a security vulnerability in MandatePay, please report it responsibly:
 
-1. **Email**: Open a [GitHub Security Advisory](https://github.com/amrav69/mandatepay/security/advisories/new) (private disclosure).
+1. **Private report**: Open a [GitHub Security Advisory](https://github.com/amrav69/mandatepay/security/advisories/new) (private disclosure).
 2. **Include**:
    - A description of the vulnerability
    - Steps to reproduce

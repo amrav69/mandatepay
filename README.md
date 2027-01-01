@@ -11,7 +11,7 @@ Chrome mobile simulation with a virtual passkey and mock orders.
 
 ## Quick start
 
-Use Rust stable and two PowerShell 7 terminals in a clean checkout. Leave
+Use Rust stable and three independent PowerShell 7 terminals in a clean checkout. Leave
 Razorpay, Telegram and LLM credentials unset, including in `.env`. The demo
 will propose wired earphones for INR 300 and create a mock order.
 
@@ -19,7 +19,7 @@ will propose wired earphones for INR 300 and create a mock order.
 
 Save two distinct random secrets in a password manager for administration
 and enrollment. Enter them at the masked prompts in the server terminal.
-Keep the enrollment key out of `.env` and the agent process.
+The master key is required at startup. Keep the enrollment key out of `.env` and the agent process.
 
 ```powershell
 $env:MANDATEPAY_API_KEY = Read-Host -MaskInput "Master key"
@@ -42,18 +42,38 @@ Enter the enrollment key and principal ID `demo-buyer`. Select **Register
 passkey**, confirm on the device and check for HTTP 201. A blank enrollment
 key disables registration. The server refuses matching master and enrollment keys.
 
-### 3. Ask the agent to create an intent
+### 3. Provision the agent once
 
-In the second terminal, generate a signing seed **once** for this demo agent.
-Save it privately for reuse with the same agent ID. The demo CLI uses the
-master key to provision the agent and can rotate its API key. Run it only
-on a trusted machine with a dedicated demo agent.
+Use a fresh **agent terminal** without server secrets. The agent reads its
+environment only and refuses inherited administrative credentials. Generate
+the seed once, store it in your secret manager and share only the public key
+printed by this command with the administrator.
 
 ```powershell
-$env:AGENT_ID = "demo-earphones"
-$env:MANDATEPAY_PRINCIPAL_ID = "demo-buyer"
-$env:MANDATEPAY_API_KEY = Read-Host -MaskInput "Master key"
 $env:MANDATEPAY_AGENT_SEED = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+cargo run --quiet --bin agent -- public-key
+```
+
+In a separate **admin terminal**, register that public key with the server.
+The response contains a one-time agent API key. Transfer only that key
+through a secure channel, then close the admin terminal. Keep the server
+master key and enrollment key out of the agent's environment.
+
+```powershell
+$headers = @{ "X-API-Key" = Read-Host -MaskInput "Master key" }
+$body = @{ agent_id = "demo-earphones"; agent_pubkey = Read-Host "Agent public key" } | ConvertTo-Json
+$created = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/agents -Headers $headers -ContentType application/json -Body $body
+# Transfer $created.api_key privately. Do not print it in recorded sessions.
+```
+
+Back in the **agent terminal**, request an intent. Reuse the agent's seed
+and key for future runs. For an existing v0.2.0 agent with a lost API key,
+an administrator can rotate it once via `POST /v1/agents/{id}/rotate`.
+Rotation invalidates the previous API key and preserves the signing key.
+
+```powershell
+$env:MANDATEPAY_PRINCIPAL_ID = "demo-buyer"
+$env:MANDATEPAY_AGENT_API_KEY = Read-Host -MaskInput "Agent API key"
 cargo run --bin agent
 ```
 
@@ -104,15 +124,43 @@ mandatepay/
 
 ## Checkout and verification
 
-The human signs the intent hash. Each cart references that hash and contains the merchant, items, prices and a fresh nonce. The server verifies both signatures and reserves the order, nonce, velocity and spend in one SQLite transaction. A gateway failure releases the spend and velocity slot. Retries require a fresh signed cart.
+The human signs the intent hash. Each cart references that hash and contains the merchant, items, prices and a fresh nonce. The server verifies both signatures and reserves the order, nonce, velocity and spend in one SQLite transaction. A confirmed gateway rejection releases the spend and rate-limit slot. Retries require a fresh signed cart. An uncertain result keeps the reservation.
 
 Mock orders stay local. To create Razorpay test orders, configure `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` with test credentials only. Neither mode transfers funds.
 
-Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace`. The CI workflow runs `ci_approvals`, `eval` and `chaos` against a disposable database with simulated approvals. Never run these fixtures against a real ledger.
+Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. The CI workflow runs `ci_approvals`, `eval` and `chaos` against a disposable database with simulated approvals. Never run these fixtures against a real ledger.
+
+## Recover an uncertain order
+
+`PENDING` means the gateway may have created an order. The agent exits
+with code 3. A lost response or server crash can also leave a reservation.
+Do not retry or release the budget until the outcome is verified.
+
+1. Stop all server instances using this ledger. Back up the SQLite database.
+   Run `cargo run --bin reconcile -- list` in its directory. The command lists
+   unresolved receipts, amounts in paise, creation times and status.
+2. Check the **same Razorpay test account**, receipt (cart ID), amount,
+   currency (INR) and order ID. If the outcome is uncertain, leave it held.
+   A missing search result alone is insufficient evidence of failure.
+3. With verified evidence, run **one** command below. Replace the examples
+   with the actual receipt, exact paise amount and confirmed order ID.
+   Crash reservations marked `pending` must be at least five minutes old.
+   Age never releases a hold automatically.
+
+```text
+cargo run --bin reconcile -- confirmed cart_example 30000 order_example
+cargo run --bin reconcile -- confirmed-absent cart_example 30000
+```
+
+The first records an existing order and keeps its spend. The second releases
+the spend and original rate-limit slot only after confirmed absence. Both
+retain the nonce and append an audit decision. The offline tool trusts the
+operator's evidence and database access. It makes no gateway requests.
+Restart the server after verification.
 
 ## Known limitations
 
-The dashboard uses the same administrative key for reading data and managing agents. The demo uses fixed velocity windows. A server crash after a reservation commits can leave a pending order that needs reconciliation.
+The dashboard uses the same administrative key for reading data and managing agents. The demo uses fixed velocity windows. Order reconciliation is manual. The demo uses a single enrollment secret across principals.
 
 ## License
 

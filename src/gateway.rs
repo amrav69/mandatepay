@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
+    /// The gateway definitively refused order creation.
+    #[error("gateway declined")]
+    Declined,
     #[error("gateway credentials not configured")]
     NotConfigured,
     #[error("razorpay http failure: {0}")]
@@ -32,6 +35,7 @@ struct RazorpayOrderResponse {
     currency: String,
     status: String,
     created_at: u64,
+    receipt: Option<String>,
 }
 
 /// Failure-injection modes for tests.
@@ -40,10 +44,22 @@ struct RazorpayOrderResponse {
 pub enum FailureMode {
     /// Immediate gateway error.
     Error,
+    /// Stay in flight until the test drops the checkout future.
+    Pending,
     /// Slow failure after a short delay (simulates a gateway timeout).
     Timeout,
     /// Success response whose body does not parse as an order.
     MalformedBody,
+}
+
+/// Only accept printable gateway identifiers suitable for receipts and CLI output.
+/// Mock order IDs use URL-safe base64 and may contain a dash.
+pub fn valid_order_id(id: &str) -> bool {
+    id.starts_with("order_")
+        && (7..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 pub enum Gateway {
@@ -98,6 +114,7 @@ impl Gateway {
         if !key_id.is_empty() && !key_secret.is_empty() {
             tracing::info!("gateway: razorpay-test keys present -> live test-mode client enabled");
             match reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(10))
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .build()
@@ -177,8 +194,12 @@ impl Gateway {
 
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(GatewayError::Api(format!("{status} {body}")));
+                    // Authentication failures are definitive. A timeout, duplicate
+                    // receipt or server error may still correspond to a remote order.
+                    if matches!(status.as_u16(), 401 | 403) {
+                        return Err(GatewayError::Declined);
+                    }
+                    return Err(GatewayError::Api(status.to_string()));
                 }
 
                 let order: RazorpayOrderResponse = resp
@@ -186,6 +207,9 @@ impl Gateway {
                     .await
                     .map_err(|e| GatewayError::Api(e.to_string()))?;
 
+                if order.receipt.as_deref() != Some(mandate.mandate_id.as_str()) {
+                    return Err(GatewayError::Api("unexpected receipt".into()));
+                }
                 Ok(GatewayOrder {
                     id: order.id,
                     entity: order.entity,
@@ -197,7 +221,8 @@ impl Gateway {
                 })
             }
             Gateway::Failing { mode } => match mode {
-                FailureMode::Error => Err(GatewayError::Api("injected gateway failure".into())),
+                FailureMode::Pending => std::future::pending().await,
+                FailureMode::Error => Err(GatewayError::Declined),
                 FailureMode::Timeout => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     Err(GatewayError::Http("injected gateway timeout".into()))
