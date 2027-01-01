@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0]
+
+### Why v0.2
+
+In v0.1 the server could sign a mandate for the agent that requested it.
+In v0.2 a human approves the exact intent with a passkey. The intent binds
+the agent's signing key, merchants, per-order cap, total budget and expiry.
+The agent signs each itemized cart and links it to that intent. Checkout
+reserves spend, order ID, nonce and rate-limit slot in one SQLite transaction
+so concurrent orders cannot exceed the approved budget.
+
+### Breaking changes
+
+- `POST /v1/mandates` has been removed. Register a passkey at `/register`,
+  bind the agent's Ed25519 public key and use `POST /v1/intents`. Wait for
+  approval before submitting `intent_id`, `cart` and `cart_signature` to
+  `POST /v1/checkout` with the agent API key.
+- Replaying a used cart nonce is rejected. Check the original order before
+  retrying with a fresh signed cart.
+- Private decision, agent, stats, metrics and chain verification reads require
+  the master key in `X-API-Key`. The dashboard starts locked. Health checks
+  remain public. Agents use their own key to poll their intents.
+
+### Added
+
+- Phone approval and rejection pages, optional Telegram link delivery and a
+  separate enrollment key for passkey registration.
+- A [threat model](THREAT_MODEL.md) linking seven attacker scenarios to tests.
+
+## [0.1.2] - 2026-08-31 (Razorpay AI Buildathon submission)
+
+### Fixed
+- TOCTOU race in the velocity limit engine
+- `allowed_merchants` stored as safely parsed JSON arrays
+
+### Added
+- `TESTING.md` coverage requirements
+- CI: fmt, clippy -D warnings, tests, tarpaulin (60%), cargo-audit, live attack suite
+
+The policy uses a 13-gate engine (listed below).
+
 ## [0.1.0] - 2026-08-28
 
 ### Added

@@ -1,14 +1,11 @@
+#[allow(dead_code)]
+mod common;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use mandatepay::{
-    app::{AppState, build_router},
-    gateway::Gateway,
-    mandates::Authority,
-    store::Db,
-};
+use mandatepay::{app::AppState, gateway::Gateway, mandates::Authority, store::Db};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::util::ServiceExt;
@@ -33,7 +30,8 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
         api_key: api_key.clone(),
         max_mandate_cap: 100_000,
     });
-    let app = build_router(state);
+    let db = state.db.clone();
+    let app = common::fixture_router(state);
 
     // health should be public, no key needed, no env needed
     let resp = app
@@ -48,7 +46,7 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // C1: create the agent with the master key, then mint with its per-agent key.
+    // Create the agent with the master key, then mint with its per-agent key.
     let resp = app
         .clone()
         .oneshot(
@@ -57,7 +55,10 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
                 .uri("/v1/agents")
                 .header("content-type", "application/json")
                 .header("x-api-key", &api_key)
-                .body(Body::from(json!({"agent_id": "fresh-agent"}).to_string()))
+                .body(Body::from(
+                    json!({"agent_id": "fresh-agent","agent_pubkey":common::passkey::public_key()})
+                        .to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -71,25 +72,13 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
     .unwrap();
     let agent_key = body["api_key"].as_str().unwrap().to_string();
 
-    // mandates should work with the in-memory, no-env app via the agent key
+    let id = common::passkey::approve(&db, "fresh-agent", 10000);
     let resp = app
-        .clone()
         .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
+            Request::post("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "fresh-agent",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 10000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 100).to_string()))
                 .unwrap(),
         )
         .await
@@ -101,7 +90,8 @@ async fn fresh_clone_no_env_still_builds_and_tests() {
             .unwrap(),
     )
     .unwrap();
-    assert!(body["mandate"]["mandate_id"].is_string());
+    assert_eq!(body["decision"], "ALLOW");
+    assert!(body["order_id"].is_string());
 }
 
 #[tokio::test]
@@ -116,11 +106,12 @@ async fn fresh_clone_chain_verify_without_env() {
         api_key: api_key.clone(),
         max_mandate_cap: 100_000,
     });
-    let app = build_router(state);
+    let app = mandatepay::app::build_router(state);
     let resp = app
         .oneshot(
             Request::builder()
                 .uri("/v1/chain/verify")
+                .header("x-api-key", &api_key)
                 .body(Body::empty())
                 .unwrap(),
         )

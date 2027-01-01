@@ -7,19 +7,19 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# H9: least-privilege default for all jobs.
+# Least-privilege default for all jobs.
 permissions:
   contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    # H9: hung tarpaulin/eval can no longer burn 6h of runner time.
+    # Hung tarpaulin/eval can no longer burn 6h of runner time.
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
-      # H9: SHA-pinned (re-pin with: git ls-remote <url>). Tags are mutable; SHAs are not.
+      # SHA-pinned (re-pin with: git ls-remote <url>). Tags are mutable; SHAs are not.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable @ 2026-09
@@ -73,10 +73,14 @@ jobs:
           # binaries directly also avoids parallel cargos fighting over the
           # build-dir file lock.
           cargo build --bin mandatepay --bin eval --bin chaos
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_MAX_CAP=100000 MANDATEPAY_SEED=$CI_SEED ./target/debug/mandatepay &
+          cargo build --example ci_approvals
+          BIN="$PWD/target/debug"
+          cd "$(mktemp -d)"
+          "$BIN/examples/ci_approvals"
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_MAX_CAP=100000 MANDATEPAY_SEED=$CI_SEED "$BIN/mandatepay" &
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
-          # H9: fail fast when the server never becomes healthy instead of
+          # Fail fast when the server never becomes healthy instead of
           # silently proceeding into a confusing eval "server unreachable".
           HEALTHY=0
           for i in $(seq 1 30); do
@@ -84,7 +88,7 @@ jobs:
             sleep 1
           done
           if [ "$HEALTHY" != "1" ]; then echo "server never became healthy"; exit 1; fi
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED ./target/debug/eval
-          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED ./target/debug/chaos
-          curl -sf http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/eval"
+          MANDATEPAY_API_KEY=$CI_API_KEY MANDATEPAY_SEED=$CI_SEED "$BIN/chaos"
+          curl -sf -H "X-API-Key: $CI_API_KEY" http://127.0.0.1:8080/v1/chain/verify | grep -q '"chain_valid":true'
 

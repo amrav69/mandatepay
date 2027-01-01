@@ -1,9 +1,9 @@
 [package]
 name = "mandatepay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-# C5: floor for let-chains (stabilized 1.88) and locked deps (validator/darling/icu require 1.86-1.88).
-rust-version = "1.88"
+# Floor for let-chains (stabilized 1.88) and locked deps (rusqlite 0.41 / validator / darling / icu require 1.89).
+rust-version = "1.89"
 default-run = "mandatepay"
 license = "MIT"
 
@@ -14,8 +14,9 @@ dotenvy = "0.15.7"
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.3"
 hex = "0.4.3"
+mandate-core = { path = "crates/mandate-core" }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_jcs = "0.2.0"
 serde_json = "1.0.151"
@@ -28,6 +29,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 validator = { version = "0.21.0", features = ["derive"] }
 
 [dev-dependencies]
+p256 = { version = "0.14", features = ["ecdsa"] }
 proptest = "1.11.0"
 tempfile = "3.27.0"
 tower = "0.5.3"
+
+[workspace]
+members = [".", "crates/mandate-core"]

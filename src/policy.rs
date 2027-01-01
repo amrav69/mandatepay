@@ -12,14 +12,23 @@ fn reject(reason: impl Into<String>) -> Decision {
     }
 }
 
-/// H11: side-effect-free validator shared by `evaluate` and the idempotency
-/// early-cache path, so the cache cannot drift from the policy. Covers every
-/// gate except the nonce claim (which has a DB side effect and stays in
-/// `evaluate`).
+/// Check policy without claiming the nonce. Only `evaluate` writes to the database.
 pub fn validate_stateless(
     authority: &Authority,
     mandate: &Mandate,
     signature_b64: &str,
+    amount_minor: u64,
+    allowed_merchants: &[String],
+) -> Decision {
+    if authority.verify(mandate, signature_b64).is_err() {
+        return reject("invalid signature");
+    }
+    validate_terms(mandate, amount_minor, allowed_merchants)
+}
+
+/// Shared policy for authenticated checkout terms.
+pub(crate) fn validate_terms(
+    mandate: &Mandate,
     amount_minor: u64,
     allowed_merchants: &[String],
 ) -> Decision {
@@ -54,10 +63,6 @@ pub fn validate_stateless(
         return reject("mandate expired");
     }
 
-    if authority.verify(mandate, signature_b64).is_err() {
-        return reject("invalid signature");
-    }
-
     if !allowed_merchants.iter().any(|m| m == &mandate.merchant_id) {
         // Generic: echoing the forged value back creates a policy oracle.
         return reject("merchant not allowlisted");
@@ -83,7 +88,7 @@ pub fn evaluate(
     allowed_merchants: &[String],
     db: &Db,
 ) -> Decision {
-    // H11: reuse the shared validator so evaluate and early-cache agree.
+    // Reject invalid mandates before claiming the nonce.
     if let Decision::Reject { reason } = validate_stateless(
         authority,
         mandate,
@@ -94,6 +99,11 @@ pub fn evaluate(
         return Decision::Reject { reason };
     }
 
+    claim(mandate, db)
+}
+
+/// Consume a nonce only after authentication and policy checks.
+pub(crate) fn claim(mandate: &Mandate, db: &Db) -> Decision {
     match db.try_claim_nonce(&mandate.nonce) {
         Ok(true) => {}
         Ok(false) => return reject("nonce already consumed: possible replay"),

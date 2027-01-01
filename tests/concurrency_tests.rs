@@ -5,47 +5,17 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use common::{ensure_agent_key, test_app};
-use mandatepay::mandates::{Authority, unix_now};
+use common::ensure_agent_key;
+
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use tower::util::ServiceExt;
 
-async fn issue_mandate(app: &axum::Router, agent_key: &str, agent: &str) -> (Value, String) {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": agent,
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let sig = body["signature"].as_str().unwrap().to_string();
-    (body["mandate"].clone(), sig)
-}
-
-async fn post_checkout(app: &axum::Router, agent_key: &str, mandate: &Value, sig: &str) -> Value {
+async fn post_checkout(
+    app: &axum::Router,
+    agent_key: &str,
+    id: &mandate_core::IntentMandate,
+) -> Value {
     let resp = app
         .clone()
         .oneshot(
@@ -54,14 +24,7 @@ async fn post_checkout(app: &axum::Router, agent_key: &str, mandate: &Value, sig
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", agent_key)
-                .body(Body::from(
-                    json!({
-                        "mandate": mandate,
-                        "signature": sig,
-                        "amount_minor": 1000
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(id, 1000).to_string()))
                 .unwrap(),
         )
         .await
@@ -76,23 +39,17 @@ async fn post_checkout(app: &axum::Router, agent_key: &str, mandate: &Value, sig
 }
 
 async fn same_mandate_barrage_once(round: usize) {
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent = format!("conc-b2-{round}");
     let agent_key = ensure_agent_key(&app, &master, &agent).await;
-    let (mandate, sig) = issue_mandate(&app, &agent_key, &agent).await;
+    let id = common::passkey::approve(&db, &agent, 50000);
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(10));
     let mut handles = Vec::new();
     for _ in 0..10 {
-        let (a, k, m, s, b) = (
-            app.clone(),
-            agent_key.clone(),
-            mandate.clone(),
-            sig.clone(),
-            barrier.clone(),
-        );
+        let (a, k, m, b) = (app.clone(), agent_key.clone(), id.clone(), barrier.clone());
         handles.push(tokio::spawn(async move {
             b.wait().await;
-            post_checkout(&a, &k, &m, &s).await
+            post_checkout(&a, &k, &m).await
         }));
     }
     let mut allow = 0;
@@ -110,7 +67,7 @@ async fn same_mandate_barrage_once(round: usize) {
         }
     }
     assert_eq!(allow + reject, 10, "round {round}: every task must answer");
-    assert!(allow >= 1, "round {round}: at least the winner must ALLOW");
+    assert_eq!(allow, 1, "round {round}: exactly one winner");
     assert_eq!(orders.len(), 1, "round {round}: duplicate gateway orders!");
     let resp = app
         .clone()
@@ -144,7 +101,7 @@ async fn concurrent_same_mandate_nonce_agent_single_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_same_agent_velocity_never_exceeded() {
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "conc-vel").await;
     let resp = app
         .clone()
@@ -160,34 +117,16 @@ async fn concurrent_same_agent_velocity_never_exceeded() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let authority = Authority::from_seed([7u8; 32]);
-    let now = unix_now();
-    let mut bodies = Vec::new();
-    for i in 0..20 {
-        let mandate = serde_json::to_value(mandatepay::mandates::Mandate {
-            version: 1,
-            mandate_id: format!("mnd_conc_vel_{i}"),
-            agent_id: "conc-vel".into(),
-            merchant_id: "merchant-001".into(),
-            action: "create_order".into(),
-            currency: "INR".into(),
-            max_amount_minor: 50_000,
-            issued_at: now - 1,
-            expires_at: now + 3_600,
-            nonce: format!("n_conc_vel_{i}"),
-        })
-        .unwrap();
-        let m: mandatepay::mandates::Mandate = serde_json::from_value(mandate.clone()).unwrap();
-        let sig = authority.sign(&m).unwrap();
-        bodies.push((mandate, sig));
-    }
+    let bodies = (0..20)
+        .map(|_| common::passkey::approve(&db, "conc-vel", 50000))
+        .collect::<Vec<_>>();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(20));
     let mut handles = Vec::new();
-    for (mandate, sig) in bodies {
+    for id in bodies {
         let (a, k, b) = (app.clone(), agent_key.clone(), barrier.clone());
         handles.push(tokio::spawn(async move {
             b.wait().await;
-            post_checkout(&a, &k, &mandate, &sig).await
+            post_checkout(&a, &k, &id).await
         }));
     }
     let mut allow = 0;

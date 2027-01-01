@@ -8,71 +8,15 @@ use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
 #[tokio::test]
-async fn mandates_rejects_without_api_key() {
-    // Renamed (was checkout_rejects_without_api_key): it posts to /v1/mandates.
-    let (app, _) = test_app();
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "agent_id": "a",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 1000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
 async fn checkout_without_valid_key_returns_401_or_403() {
-    // H8: real checkout auth coverage under the per-agent model. Three cases:
+    // Real checkout auth coverage under the per-agent model. Three cases:
     // no key -> 401; master key (wrong scope) -> 401/403; another agent's key -> 401/403.
-    let (app, master) = test_app();
-    let agent_key = ensure_agent_key(&app, &master, "h8-agent").await;
+    let (app, master, db) = common::approval_app();
+    let _agent_key = ensure_agent_key(&app, &master, "h8-agent").await;
     let other_key = ensure_agent_key(&app, &master, "h8-other").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "h8-agent",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 5000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
-    let payload = json!({"mandate": mandate, "signature": sig, "amount_minor": 100});
+    let intent = common::passkey::approve(&db, "h8-agent", 5000);
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 100);
 
     // No key.
     let resp = app
@@ -114,38 +58,22 @@ async fn checkout_without_valid_key_returns_401_or_403() {
 
 #[tokio::test]
 async fn verify_endpoint_validates_signature() {
-    let (app, master) = test_app();
-    let agent_key = ensure_agent_key(&app, &master, "agent-1").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "agent-1",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
+    let (app, _) = test_app();
+    let mandate = mandatepay::mandates::Mandate {
+        version: 1,
+        mandate_id: "legacy".into(),
+        agent_id: "agent-1".into(),
+        merchant_id: "merchant-001".into(),
+        action: "create_order".into(),
+        currency: "INR".into(),
+        max_amount_minor: 50000,
+        issued_at: 1,
+        expires_at: 601,
+        nonce: "legacy".into(),
+    };
+    let sig = mandatepay::mandates::Authority::from_seed([7; 32])
+        .sign(&mandate)
         .unwrap();
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
     let resp = app
         .oneshot(
             Request::builder()
@@ -171,26 +99,18 @@ async fn verify_endpoint_validates_signature() {
 
 #[tokio::test]
 async fn chain_verify_true_after_writes() {
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "chain-test").await;
     for _ in 0..2 {
+        let intent = common::passkey::approve(&db, "chain-test", 10000);
         let resp = app
             .clone()
             .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/mandates")
-                    .header("content-type", "application/json")
+                Request::post("/v1/checkout")
                     .header("x-api-key", &agent_key)
+                    .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({
-                            "agent_id": "chain-test",
-                            "merchant_id": "merchant-001",
-                            "currency": "INR",
-                            "max_amount_minor": 10000,
-                            "ttl_secs": 600
-                        })
-                        .to_string(),
+                        common::passkey::checkout(&intent, 100).to_string(),
                     ))
                     .unwrap(),
             )
@@ -203,6 +123,7 @@ async fn chain_verify_true_after_writes() {
             Request::builder()
                 .method("GET")
                 .uri("/v1/chain/verify")
+                .header("x-api-key", &master)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -390,86 +311,46 @@ async fn get_agent_requires_auth() {
 }
 
 #[tokio::test]
-async fn public_decisions_redact_nonce_master_sees_full() {
-    // H5 regression: unauthenticated decision reads must not expose full nonces.
-    let (app, master) = test_app();
+async fn private_decisions_require_master_and_protect_nonce() {
+    // Unauthenticated decision reads must not expose full nonces.
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "redact-agent").await;
+    let intent = common::passkey::approve(&db, "redact-agent", 50000);
     let resp = app
         .clone()
         .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
+            Request::post("/v1/checkout")
                 .header("x-api-key", &agent_key)
+                .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
-                        "agent_id": "redact-agent",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
+                    common::passkey::checkout(&intent, 100).to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let full_nonce = body["mandate"]["nonce"].as_str().unwrap().to_string();
+    let full_nonce = format!("cart_nonce_{}", intent.nonce);
     assert!(full_nonce.len() > 8);
 
-    let get_list = |key: Option<String>| {
-        let app = app.clone();
-        async move {
-            let mut req = Request::builder()
-                .method("GET")
-                .uri("/v1/decisions?limit=5");
-            if let Some(k) = key {
-                req = req.header("x-api-key", k);
-            }
-            let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body: Value = serde_json::from_slice(
-                &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            body["decisions"].as_array().unwrap().len()
+    for key in [None, Some(agent_key.as_str())] {
+        let mut req = Request::get("/v1/decisions?limit=5");
+        if let Some(k) = key {
+            req = req.header("x-api-key", k);
         }
-    };
-    assert!(get_list(None).await > 0);
-    // Public payload must not contain the full nonce.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/decisions?limit=5")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    for d in body["decisions"].as_array().unwrap() {
-        let payload = d["payload"].as_str().unwrap_or("");
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let data = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains(&full_nonce));
         assert!(
-            !payload.contains(&full_nonce),
-            "public decisions must not leak full nonce"
+            serde_json::from_slice::<Value>(&data)
+                .unwrap()
+                .get("decisions")
+                .is_none()
         );
     }
     // Master sees the full nonce.
@@ -522,7 +403,7 @@ async fn list_agents_rejects_unknown_sort_order() {
 
 #[tokio::test]
 async fn list_agents_requires_auth() {
-    // C2 regression: list must be at least as protected as single-agent reads.
+    // List must be at least as protected as single-agent reads.
     let (app, _) = test_app();
     let resp = app
         .oneshot(
@@ -587,40 +468,10 @@ async fn list_agents_sort() {
 
 #[tokio::test]
 async fn forged_merchant_does_not_leak_allowlist() {
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "oracle-agent").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "oracle-agent",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mut mandate = body["mandate"].clone();
-    mandate["merchant_id"] = json!("merchant-999");
-    let sig = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, "oracle-agent", 50000);
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -629,68 +480,34 @@ async fn forged_merchant_does_not_leak_allowlist() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({
-                        "mandate": mandate,
-                        "signature": sig,
-                        "amount_minor": 10000
-                    })
+                    {
+                        let mut c = common::passkey::cart(&id, 10000, "forged");
+                        c.merchant_id = "merchant-999".into();
+                        common::passkey::signed(&id, &c)
+                    }
                     .to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["decision"], "REJECT");
-    assert_eq!(body["reason"], "invalid signature");
+    assert_eq!(body, json!({"error":"approval rejected"}));
 }
 
 #[tokio::test]
-async fn retry_same_nonce_returns_cached_order_not_replay_error() {
-    let (app, master) = test_app();
+async fn retry_same_nonce_rejected_and_original_order_preserved() {
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "retry-agent").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "retry-agent",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
-    let payload = json!({
-        "mandate": mandate,
-        "signature": sig,
-        "amount_minor": 10000
-    });
+    let intent = common::passkey::approve(&db, "retry-agent", 50000);
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 10000);
     let resp = app
         .clone()
         .oneshot(
@@ -732,19 +549,23 @@ async fn retry_same_nonce_returns_cached_order_not_replay_error() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["decision"], "ALLOW");
-    assert_eq!(body["order_id"].as_str().unwrap(), order_id);
+    assert_eq!(body["decision"], "REJECT");
+    assert!(body["order_id"].is_null());
     assert!(
         body["reason"]
             .as_str()
             .unwrap()
-            .contains("idempotent replay")
+            .contains("nonce already consumed")
+    );
+    assert_eq!(
+        db.get_cached_order(&format!("c_{}", id.nonce)).unwrap(),
+        Some(order_id)
     );
 }
 
 #[tokio::test]
 async fn agent_cap_below_mandate_cap_rejects_checkout() {
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_id = "cap-test-agent";
     let _ = app
         .clone()
@@ -759,39 +580,10 @@ async fn agent_cap_below_mandate_cap_rejects_checkout() {
         )
         .await
         .unwrap();
-    // C1: PATCH is master-gated; mandates/checkout need the per-agent key.
+    // PATCH is master-gated; mandates/checkout need the per-agent key.
     let agent_key = ensure_agent_key(&app, &master, agent_id).await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": agent_id,
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 5000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, agent_id, 5000);
+    let id = intent;
     let resp = app
         .oneshot(
             Request::builder()
@@ -799,14 +591,7 @@ async fn agent_cap_below_mandate_cap_rejects_checkout() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "mandate": mandate,
-                        "signature": sig,
-                        "amount_minor": 500
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 500).to_string()))
                 .unwrap(),
         )
         .await
@@ -833,7 +618,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
     // and for the weak DB-only test at tests/mandates_tests.rs:192.
     // This is an end-to-end test through axum Router, not just Db, so it would
     // fail if the rollback call in app.rs were deleted.
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_id = "vel-e2e-rollback-test";
 
     // Set velocity_limit = 1 for this agent so the second checkout hits the limit
@@ -856,37 +641,8 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
     let agent_key = ensure_agent_key(&app, &master, agent_id).await;
 
     // First mandate + checkout should be ALLOW (consumes 1 velocity token)
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": agent_id,
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate1 = body["mandate"].clone();
-    let sig1 = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, agent_id, 50000);
+    let id1 = intent;
 
     let resp = app
         .clone()
@@ -897,8 +653,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "mandate": mandate1, "signature": sig1, "amount_minor": 1000 })
-                        .to_string(),
+                    common::passkey::checkout(&id1, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -914,37 +669,8 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
     assert_eq!(body["decision"], "ALLOW", "first checkout should be ALLOW");
 
     // Second mandate (different nonce) should be REJECT for velocity, not for replay
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": agent_id,
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate2 = body["mandate"].clone();
-    let sig2 = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, agent_id, 50000);
+    let id2 = intent;
 
     let resp = app
         .clone()
@@ -955,8 +681,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "mandate": mandate2, "signature": sig2, "amount_minor": 1000 })
-                        .to_string(),
+                    common::passkey::checkout(&id2, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -990,8 +715,7 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
                 .body(Body::from(
-                    json!({ "mandate": mandate2, "signature": sig2, "amount_minor": 1000 })
-                        .to_string(),
+                    common::passkey::checkout(&id2, 1000).to_string(),
                 ))
                 .unwrap(),
         )
@@ -1020,40 +744,11 @@ async fn velocity_reject_rolls_back_nonce_so_retry_not_replay() {
 async fn idempotency_cache_amount_mismatch_not_returned() {
     // Regression for src/app.rs:235-253 — early cache must also verify amount matches cached order.
     // Same mandate_id with two different valid amounts: second checkout must NOT silently return the first cached order.
-    let (app, master) = test_app();
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "idempotent-amount-test").await;
 
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "idempotent-amount-test",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
+    let intent = common::passkey::approve(&db, "idempotent-amount-test", 50000);
+    let id = intent;
 
     // First checkout with amount 1000 should be ALLOW and cache order with amount 1000
     let resp = app
@@ -1064,10 +759,7 @@ async fn idempotency_cache_amount_mismatch_not_returned() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({ "mandate": mandate, "signature": sig, "amount_minor": 1000 })
-                        .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 1000).to_string()))
                 .unwrap(),
         )
         .await
@@ -1093,10 +785,7 @@ async fn idempotency_cache_amount_mismatch_not_returned() {
                 .uri("/v1/checkout")
                 .header("content-type", "application/json")
                 .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({ "mandate": mandate, "signature": sig, "amount_minor": 2000 })
-                        .to_string(),
-                ))
+                .body(Body::from(common::passkey::checkout(&id, 2000).to_string()))
                 .unwrap(),
         )
         .await

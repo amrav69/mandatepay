@@ -1,8 +1,9 @@
 use crate::mandates::unix_now;
+use mandate_core::PasskeyPrincipal;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionRow {
@@ -33,14 +34,14 @@ pub struct AgentPolicy {
     pub allowed_merchants: Vec<String>,
 }
 
-/// H2/M44: single source of truth for new-agent defaults. The checkout fallback
+/// Single source of truth for new-agent defaults. The checkout fallback
 /// for unknown agents uses these too (previously the looser server cap, 2x looser).
 pub const DEFAULT_AGENT_MAX_CAP: u64 = 50_000;
 pub const DEFAULT_VELOCITY_LIMIT: u32 = 50;
 pub const DEFAULT_VELOCITY_WINDOW_SECS: u64 = 60;
 /// Upper bound for velocity windows. Larger windows collapse the aligned window
 /// computation toward window_start 0 and never reset in practice; beyond a week
-/// is a caller bug, rejected at both layers (C3 covers the i64::MAX wrap).
+/// is a caller bug, rejected at both layers (including values above i64::MAX).
 pub const MAX_VELOCITY_WINDOW_SECS: u64 = 604_800;
 /// Longest mandate lifetime issuable (`ttl_secs` validator is 60..=86400).
 pub const MAX_MANDATE_TTL_SECS: u64 = 86_400;
@@ -64,9 +65,12 @@ pub struct VelocityOutcome {
     pub window_start: u64,
 }
 
-pub struct Db(Mutex<Connection>);
+/// The SQLite store. Cloning shares one connection behind a mutex, so a test
+/// can seed rows directly while the router serves the same database.
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
 
-// M4: helpers for safe i64 -> u32/u64 conversion with explicit bounds check (no silent wrap)
+// Helpers for safe i64 -> u32/u64 conversion with explicit bounds check (no silent wrap)
 fn checked_u32(v: i64, col: usize, field: &str) -> rusqlite::Result<u32> {
     u32::try_from(v).map_err(|_| {
         rusqlite::Error::InvalidColumnType(col, field.into(), rusqlite::types::Type::Integer)
@@ -83,17 +87,17 @@ fn checked_u64(v: i64, col: usize, field: &str) -> rusqlite::Result<u64> {
     Ok(v as u64)
 }
 
-/// C3: checked u64 -> i64 for DB writes. Rejects values that would wrap negative
+/// Checked u64 -> i64 for DB writes. Rejects values that would wrap negative
 /// instead of silently storing them (stored DoS via `as i64` wrap).
 fn checked_i64(v: u64, field: &str) -> rusqlite::Result<i64> {
     i64::try_from(v)
         .map_err(|_| rusqlite::Error::InvalidParameterName(format!("{field} exceeds i64::MAX")))
 }
 
-/// C1: default allowlist for brand-new agents (per-agent value is authoritative after creation).
+/// Default allowlist for brand-new agents (per-agent value is authoritative after creation).
 pub const DEFAULT_ALLOWLIST_JSON: &str = r#"["merchant-001"]"#;
 
-/// C1: generate a fresh per-agent API key (32B base64) and its SHA256 hex hash.
+/// Generate a fresh per-agent API key (32B base64) and its SHA256 hex hash.
 /// Plaintext is returned once to the admin caller; only the hash is stored.
 pub fn generate_agent_key() -> (String, String) {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -104,7 +108,7 @@ pub fn generate_agent_key() -> (String, String) {
     (plaintext, hash)
 }
 
-/// C1: hash a candidate plaintext the same way for constant-time comparison.
+/// Hash a candidate plaintext the same way for constant-time comparison.
 fn hash_candidate(provided: &str) -> String {
     hex::encode(Sha256::digest(provided.as_bytes()))
 }
@@ -148,7 +152,18 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'completed'
 );
+CREATE TABLE IF NOT EXISTS spend (
+    cart_id TEXT PRIMARY KEY NOT NULL,
+    intent_id TEXT NOT NULL,
+    nonce TEXT NOT NULL UNIQUE,
+    cart_hash BLOB NOT NULL CHECK(length(cart_hash)=32),
+    amount_paise INTEGER NOT NULL CHECK(amount_paise>0),
+    window_start INTEGER NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS spend_by_intent ON spend(intent_id, released);
 CREATE TABLE IF NOT EXISTS agents (
+    agent_pubkey TEXT,
     agent_id TEXT PRIMARY KEY,
     max_cap INTEGER NOT NULL DEFAULT 50000,
     velocity_limit INTEGER NOT NULL DEFAULT 50,
@@ -164,13 +179,325 @@ CREATE TABLE IF NOT EXISTS agent_velocity (
     count INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (agent_id, window_start)
 );
+CREATE TABLE IF NOT EXISTS passkeys (
+    principal_id TEXT NOT NULL,
+    credential_id TEXT PRIMARY KEY,
+    public_key_spki BLOB NOT NULL,
+    rp_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS challenges (
+    id TEXT PRIMARY KEY,
+    challenge BLOB NOT NULL,
+    purpose TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS intents (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    intent_json TEXT NOT NULL,
+    intent_hash BLOB NOT NULL UNIQUE CHECK(length(intent_hash)=32),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','expired')),
+    assertion_json TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 ";
+
+/// Stored intent and the canonical hash the authenticator must sign.
+pub struct StoredIntent {
+    /// Agent that created the request.
+    pub agent_id: String,
+    /// Exact proposed terms.
+    pub intent: mandate_core::IntentMandate,
+    /// Original challenge.
+    pub hash: [u8; 32],
+    /// Current lifecycle state, including expiration.
+    pub status: String,
+    /// Latest time for the human to respond.
+    pub deadline: u64,
+    /// Server-only WebAuthn approval bundle.
+    pub(crate) assertion: Option<String>,
+}
+
+impl Db {
+    /// Bind a previously unregistered key. Repeating an identical binding is safe.
+    pub(crate) fn bind_key(&self, id: &str, key: &str) -> rusqlite::Result<bool> {
+        let conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let changed = conn.execute(
+            "UPDATE agents SET agent_pubkey=?2 WHERE agent_id=?1
+             AND (agent_pubkey IS NULL OR agent_pubkey=?2)",
+            params![id, key],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Verify the intent key is the one enrolled by the administrator.
+    pub(crate) fn key_matches(&self, id: &str, key: &str) -> rusqlite::Result<bool> {
+        let conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id=?1 AND agent_pubkey=?2)",
+            params![id, key],
+            |r| r.get(0),
+        )
+    }
+
+    /// Reserve nonce, velocity, budget and order together, before any network I/O.
+    pub(crate) fn reserve_cart(
+        &self,
+        row: &StoredIntent,
+        api_key: &str,
+        principal: &PasskeyPrincipal,
+        approval: &mandate_core::PrincipalApproval,
+        cart: &mandate_core::CartMandate,
+        signature: &str,
+    ) -> Result<Option<&'static str>, crate::error::AppError> {
+        use crate::error::AppError;
+        let invalid = || AppError::BadRequest("approval rejected".into());
+        let mut conn = self.0.lock().map_err(|_| invalid())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = unix_now();
+        let i = &row.intent;
+        // Recheck the policy, credential and approval snapshot under the write lock.
+        let (cap, allowed): (i64, String) = tx
+            .query_row(
+                "SELECT a.max_cap, a.allowed_merchants
+             FROM agents a JOIN intents i ON i.agent_id=a.agent_id
+             JOIN passkeys p ON p.principal_id=?1 AND p.credential_id=?2
+                AND p.public_key_spki=?3 AND p.rp_id=?4 AND p.origin=?5
+             WHERE a.agent_id=?6 AND a.api_key_hash=?7 AND a.agent_pubkey=?8
+                AND i.id=?9 AND i.intent_hash=?10 AND i.status='approved'
+                AND i.assertion_json=?11 AND i.intent_json=?12",
+                params![
+                    principal.principal_id,
+                    principal.credential_id,
+                    principal.public_key_spki,
+                    principal.rp_id,
+                    principal.origin,
+                    row.agent_id,
+                    hash_candidate(api_key.trim()),
+                    i.agent_pubkey,
+                    i.intent_id,
+                    row.hash,
+                    row.assertion,
+                    serde_json::to_string(i).map_err(|_| invalid())?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| invalid())?;
+        let merchants: Vec<String> = serde_json::from_str(&allowed).map_err(|_| invalid())?;
+        // Phase 2.5 used the intent id or intent_id:merchant as the order key.
+        let prior: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(amount),0) FROM orders
+             WHERE (mandate_id=?1 OR (mandate_id>=?1||':' AND mandate_id<?1||';'))
+             AND status IN ('pending','completed')
+             AND NOT EXISTS (SELECT 1 FROM spend WHERE cart_id=orders.mandate_id)",
+            [&i.intent_id],
+            |r| r.get(0),
+        )?;
+        let spent: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(amount_paise),0) FROM spend WHERE intent_id=?1 AND released=0",
+            [&i.intent_id],
+            |r| r.get(0),
+        )?;
+        let approved = mandate_core::verify_checkout(
+            i,
+            approval,
+            principal,
+            cart,
+            signature,
+            u64::try_from(spent.checked_add(prior).ok_or_else(invalid)?).map_err(|_| invalid())?,
+            now,
+        )
+        .map_err(|_| invalid())?;
+        if i.per_order_cap_minor > u64::try_from(cap).map_err(|_| invalid())?
+            || !merchants.contains(&approved.merchant_id)
+        {
+            return Ok(Some("amount or merchant exceeds agent policy"));
+        }
+        if tx.execute(
+            "INSERT OR IGNORE INTO nonces(nonce,claimed_at) VALUES(?1,?2)",
+            params![approved.cart_nonce, checked_i64(now, "now")?],
+        )? != 1
+        {
+            return Ok(Some("nonce already consumed"));
+        }
+        let velocity = Self::charge_velocity(&tx, &row.agent_id, now)?;
+        if !velocity.allowed {
+            return Ok(Some("velocity limit exceeded"));
+        }
+        let hash = mandate_core::cart_hash(cart).map_err(|_| invalid())?;
+        let amount = checked_i64(approved.amount_minor, "paise")?;
+        let window = checked_i64(velocity.window_start, "window")?;
+        let recorded = tx.execute(
+            "INSERT OR IGNORE INTO spend
+             (cart_id,intent_id,nonce,cart_hash,amount_paise,window_start)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                cart.cart_id,
+                i.intent_id,
+                approved.cart_nonce,
+                hash,
+                amount,
+                window
+            ],
+        )?;
+        if recorded != 1 {
+            return Ok(Some("duplicate cart or nonce already consumed"));
+        }
+        let reserved = tx.execute(
+            "INSERT OR IGNORE INTO orders (mandate_id,order_id,amount,created_at,status)
+             VALUES(?1,'__PENDING__',?2,?3,'pending')",
+            params![cart.cart_id, amount, checked_i64(now, "now")?],
+        )?;
+        if reserved != 1 {
+            return Ok(Some("duplicate cart"));
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// A failed gateway call restores the exact budget and velocity charge, never the nonce.
+    pub(crate) fn fail_cart(&self, id: &str, agent: &str) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let failed = tx.execute(
+            "UPDATE orders SET status='failed',order_id='__FAILED__'
+             WHERE mandate_id=?1 AND status='pending'",
+            [id],
+        )?;
+        let released = tx.execute(
+            "UPDATE spend SET released=1 WHERE cart_id=?1 AND released=0",
+            [id],
+        )?;
+        if failed != 1 || released != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.execute(
+            "UPDATE agent_velocity SET count=count-1 WHERE count>0 AND agent_id=?1
+             AND window_start=(SELECT window_start FROM spend WHERE cart_id=?2)",
+            params![agent, id],
+        )?;
+        tx.commit()
+    }
+
+    /// Resolve a unique agent from a presented key, never a caller-supplied identity.
+    pub fn intent_agent(&self, key: &str) -> Option<String> {
+        if key.trim().is_empty() {
+            return None;
+        }
+        self.0
+            .lock()
+            .ok()?
+            .query_row(
+                "SELECT min(agent_id) FROM agents WHERE api_key_hash=?1 HAVING count(*)=1",
+                [hash_candidate(key.trim())],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Persist an intent once. Reusing the same signed challenge is forbidden.
+    pub fn create_intent(
+        &self,
+        agent: &str,
+        intent: &mandate_core::IntentMandate,
+        now: u64,
+    ) -> Option<()> {
+        let hash = mandate_core::intent_hash(intent).ok()?;
+        let deadline = intent.expires_at.min(now.checked_add(900)?);
+        if deadline <= now {
+            return None;
+        }
+        let now = i64::try_from(now).ok()?;
+        let deadline = i64::try_from(deadline).ok()?;
+        self.0.lock().ok()?.execute(
+            "INSERT INTO intents(id,agent_id,intent_json,intent_hash,status,created_at,expires_at)
+             VALUES (?1,?2,?3,?4,'pending',?5,?6)",
+            params![intent.intent_id,agent,serde_json::to_string(intent).ok()?,hash.as_slice(),now,deadline]).ok()?;
+        Some(())
+    }
+
+    /// Read stored terms only if their canonical hash and id still match.
+    pub fn get_intent(&self, id: &str, now: u64) -> Option<StoredIntent> {
+        let now = i64::try_from(now).ok()?;
+        let db = self.0.lock().ok()?;
+        db.execute("UPDATE intents SET status='expired' WHERE id=?1 AND status='pending' AND expires_at<=?2",params![id,now]).ok()?;
+        let (agent_id, raw, hash, status, deadline, assertion) = db
+            .query_row(
+                "SELECT agent_id, intent_json, intent_hash, status, expires_at, assertion_json
+             FROM intents WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, [u8; 32]>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let intent: mandate_core::IntentMandate = serde_json::from_str(&raw).ok()?;
+        if intent.intent_id != id || mandate_core::intent_hash(&intent).ok()? != hash {
+            return None;
+        }
+        Some(StoredIntent {
+            agent_id,
+            intent,
+            hash,
+            status,
+            deadline: u64::try_from(deadline).ok()?,
+            assertion,
+        })
+    }
+
+    /// Only one decision can win, and only for the unchanged pending proposal.
+    pub fn decide_intent(&self, row: &StoredIntent, assertion: Option<&str>, now: u64) -> bool {
+        let (Ok(now), Ok(deadline)) = (i64::try_from(now), i64::try_from(row.deadline)) else {
+            return false;
+        };
+        let Ok(db) = self.0.lock() else { return false };
+        let Ok(raw) = serde_json::to_string(&row.intent) else {
+            return false;
+        };
+        let status = if assertion.is_some() {
+            "approved"
+        } else {
+            "rejected"
+        };
+        matches!(db.execute(
+            "UPDATE intents SET status=?1, assertion_json=?2 WHERE id=?3 AND status='pending'
+             AND expires_at>?4 AND intent_hash=?5 AND intent_json=?6 AND agent_id=?7 AND expires_at=?8",
+            params![status,assertion,row.intent.intent_id,now,row.hash.as_slice(),raw,row.agent_id,deadline]),Ok(1))
+    }
+
+    /// List only credentials scoped to this principal and deployment.
+    pub fn approval_credentials(
+        &self,
+        principal: &str,
+        rp: &str,
+        origin: &str,
+    ) -> Option<Vec<String>> {
+        let db = self.0.lock().ok()?;
+        let mut stmt=db.prepare("SELECT credential_id FROM passkeys WHERE principal_id=?1 AND rp_id=?2 AND origin=?3").ok()?;
+        stmt.query_map(params![principal, rp, origin], |r| r.get(0))
+            .ok()?
+            .collect::<rusqlite::Result<_>>()
+            .ok()
+    }
+}
 
 impl Db {
     fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
         // PRAGMA table_info cannot take a bound parameter; table/column are
         // internal constants only, allowlisted so a future caller cannot inject.
-        const ALLOWED_TABLES: &[&str] = &["decisions", "orders", "agents", "nonces"];
+        const ALLOWED_TABLES: &[&str] = &["decisions", "orders", "agents", "nonces", "challenges"];
         if !ALLOWED_TABLES.contains(&table) {
             return Err(rusqlite::Error::InvalidParameterName(format!(
                 "unexpected table {table}"
@@ -193,7 +520,7 @@ impl Db {
     pub fn open(path: &str) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        // C2 migration: handle DBs created before audit_hash/prev_hash and before orders.status
+        // Handle DBs created before audit_hash/prev_hash and before orders.status
         // Use both user_version and column existence for idempotency across upgrades.
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -213,7 +540,7 @@ impl Db {
                 [],
             )?;
         }
-        // Migration v2: orders.status for C4 pending reservation
+        // Migration v2: orders.status for pending reservation
         let has_status = Self::column_exists(&conn, "orders", "status")?;
         if !has_status {
             conn.execute(
@@ -221,13 +548,25 @@ impl Db {
                 [],
             )?;
         }
-        // Migration v3 (C1): agents.api_key_hash for per-agent keys.
+        // Migration v3: agents.api_key_hash for per-agent keys.
         // Existing rows keep '' until rotated; operator must call
         // POST /v1/agents/:id/rotate with the master key to issue a usable key.
         let has_key_hash = Self::column_exists(&conn, "agents", "api_key_hash")?;
         if !has_key_hash {
             conn.execute(
                 "ALTER TABLE agents ADD COLUMN api_key_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !Self::column_exists(&conn, "agents", "agent_pubkey")? {
+            conn.execute("ALTER TABLE agents ADD COLUMN agent_pubkey TEXT", [])?;
+        }
+        // Migration v4 (2.3): bind each challenge to the principal it was
+        // minted for, so a challenge for A cannot enroll B.
+        let has_challenge_principal = Self::column_exists(&conn, "challenges", "principal_id")?;
+        if !has_challenge_principal {
+            conn.execute(
+                "ALTER TABLE challenges ADD COLUMN principal_id TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -291,10 +630,10 @@ impl Db {
                 prev = hash;
             }
         }
-        if version < 2 {
-            conn.execute_batch("PRAGMA user_version = 2")?;
+        if version < 3 {
+            conn.execute_batch("PRAGMA user_version = 3")?;
         }
-        Ok(Db(Mutex::new(conn)))
+        Ok(Db(Arc::new(Mutex::new(conn))))
     }
 
     pub fn record_decision(
@@ -304,7 +643,7 @@ impl Db {
         reason: &str,
         payload: &str,
     ) -> rusqlite::Result<()> {
-        // M7: rusqlite Transaction API (IMMEDIATE) instead of manual BEGIN/COMMIT
+        // rusqlite Transaction API (IMMEDIATE) instead of manual BEGIN/COMMIT
         // strings, so a COMMIT failure also rolls back and cannot leave the
         // connection stuck inside a transaction. The Mutex still serializes
         // threads; the transaction serializes at SQLite level (no chain fork).
@@ -373,10 +712,11 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Delete expired nonces and stale velocity windows. Returns
-    /// `(nonces_deleted, velocity_rows_deleted)`. Never touches `decisions`
-    /// (hash chain) or `orders` (idempotency). Short synchronous DELETEs; the
-    /// mutex is released before returning so callers never hold it across `.await`.
+    /// Delete expired nonces, stale velocity windows and spent registration
+    /// challenges. Returns `(nonces_deleted, velocity_rows_deleted)`. Never
+    /// touches `decisions` (hash chain) or `orders` (idempotency). Short
+    /// synchronous DELETEs; the mutex is released before returning so callers
+    /// never hold it across `.await`.
     pub fn prune_expired(&self) -> rusqlite::Result<(usize, usize)> {
         self.prune_expired_at(unix_now())
     }
@@ -393,6 +733,12 @@ impl Db {
         let velocity_deleted = conn.execute(
             "DELETE FROM agent_velocity WHERE window_start < ?1",
             params![velocity_cutoff],
+        )?;
+        // Challenges are single-use rows; once spent or expired they are
+        // garbage. Their count is deliberately not in the returned tuple.
+        conn.execute(
+            "DELETE FROM challenges WHERE expires_at < ?1 OR used = 1",
+            params![checked_i64(now, "now")?],
         )?;
         Ok((nonces_deleted, velocity_deleted))
     }
@@ -448,7 +794,7 @@ impl Db {
     }
 
     pub fn verify_chain(&self) -> rusqlite::Result<bool> {
-        // M10: snapshot rows under the lock, then hash outside it so writers
+        // Snapshot rows under the lock, then hash outside it so writers
         // are not blocked for the whole walk. A concurrent write may land
         // after the snapshot (verified on next call) but can never corrupt
         // this verification pass.
@@ -561,7 +907,7 @@ impl Db {
         order_id: &str,
         amount: u64,
     ) -> rusqlite::Result<()> {
-        // H3: defense in depth — even though app.rs validates amount <= i64::MAX, also guard here
+        // Defense in depth — even though app.rs validates amount <= i64::MAX, also guard here
         if amount > i64::MAX as u64 {
             return Err(rusqlite::Error::InvalidParameterName(
                 "amount exceeds i64::MAX".into(),
@@ -575,7 +921,7 @@ impl Db {
         Ok(())
     }
 
-    /// C4: atomic pending reservation claimed *before* gateway call.
+    /// Atomic pending reservation claimed *before* gateway call.
     /// Returns true if reservation succeeded (we own the mandate), false if another request already holds it.
     // TODO(phase3): a stale pending row (crash between reserve and
     // finalize/clear) blocks its mandate_id forever. That failure mode is
@@ -601,10 +947,13 @@ impl Db {
         order_id: &str,
     ) -> rusqlite::Result<()> {
         let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
+        let changed=conn.execute(
             "UPDATE orders SET order_id = ?1, status = 'completed' WHERE mandate_id = ?2 AND status = 'pending'",
             params![order_id, mandate_id],
         )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -629,7 +978,7 @@ impl Db {
         }
     }
 
-    /// C1: first-touch create. Returns (policy, Some(plaintext_key)) only when the
+    /// First-touch create. Returns (policy, Some(plaintext_key)) only when the
     /// row was newly created or a legacy row without a key was migrated; otherwise
     /// (existing keyed row) returns (policy, None) since plaintext is unrecoverable.
     pub fn get_or_create_agent(
@@ -689,7 +1038,7 @@ impl Db {
         ))
     }
 
-    /// C1: verify a presented per-agent key against the stored SHA256 hash.
+    /// Verify a presented per-agent key against the stored SHA256 hash.
     /// Unknown agents and empty hashes fail closed.
     pub fn verify_agent_key(&self, agent_id: &str, provided: &str) -> rusqlite::Result<bool> {
         if provided.trim().is_empty() || agent_id.trim().is_empty() {
@@ -716,7 +1065,7 @@ impl Db {
         Ok(candidate.as_bytes().ct_eq(hash.as_bytes()).into())
     }
 
-    /// C1: rotate an agent key (master-gated at HTTP layer). Returns new plaintext once.
+    /// Rotate an agent key (master-gated at HTTP layer). Returns new plaintext once.
     pub fn rotate_agent_key(&self, agent_id: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let exists: bool = conn.query_row(
@@ -753,6 +1102,14 @@ impl Db {
              VALUES (?1, 50000, 50, 60, '[\"merchant-001\"]', ?2, ?2)",
             params![agent_id, now as i64],
         )?;
+        Self::charge_velocity(&conn, agent_id, now)
+    }
+
+    fn charge_velocity(
+        conn: &Connection,
+        agent_id: &str,
+        now: u64,
+    ) -> rusqlite::Result<VelocityOutcome> {
         let (velocity_limit, velocity_window_secs): (i64, i64) = conn.query_row(
             "SELECT velocity_limit, velocity_window_secs FROM agents WHERE agent_id = ?1",
             params![agent_id],
@@ -772,7 +1129,9 @@ impl Db {
         // sliding log. All checkouts in [window_start, window_start+window) share
         // one budget, and budgets reset on window boundaries. Simple and cheap;
         // a sliding window would need per-checkout timestamps and pruning.
-        let window_start = now - (now % velocity_window_secs as u64);
+        let window_start = now
+            .checked_sub(now % velocity_window_secs as u64)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
         conn.execute(
             "INSERT INTO agent_velocity (agent_id, window_start, count) VALUES (?1, ?2, 1)
              ON CONFLICT(agent_id, window_start) DO UPDATE SET count = count + 1",
@@ -869,7 +1228,7 @@ impl Db {
         }
     }
 
-    /// H8: atomic UPDATE without read-modify-write race. Only supplied fields are updated.
+    /// Atomic UPDATE without read-modify-write race. Only supplied fields are updated.
     pub fn update_agent(
         &self,
         agent_id: &str,
@@ -963,6 +1322,26 @@ impl Db {
         velocity_window_secs: Option<u64>,
         allowed_merchants: Option<Vec<String>>,
     ) -> rusqlite::Result<(bool, Option<String>)> {
+        self.create_agent_with_key(
+            agent_id,
+            max_cap,
+            velocity_limit,
+            velocity_window_secs,
+            allowed_merchants,
+            None,
+        )
+    }
+
+    /// Atomically create an agent with an optional administrator-supplied signing key.
+    pub(crate) fn create_agent_with_key(
+        &self,
+        agent_id: &str,
+        max_cap: Option<u64>,
+        velocity_limit: Option<u32>,
+        velocity_window_secs: Option<u64>,
+        allowed_merchants: Option<Vec<String>>,
+        pubkey: Option<&str>,
+    ) -> rusqlite::Result<(bool, Option<String>)> {
         let max_cap_val = checked_i64(max_cap.unwrap_or(50000), "max_cap")?;
         let velocity_limit_val = velocity_limit.unwrap_or(50) as i64;
         let win_v = velocity_window_secs.unwrap_or(60);
@@ -980,7 +1359,7 @@ impl Db {
         let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = unix_now() as i64;
         let changed = conn.execute(
-            "INSERT OR IGNORE INTO agents (agent_id, max_cap, velocity_limit, velocity_window_secs, allowed_merchants, api_key_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            "INSERT OR IGNORE INTO agents (agent_id, max_cap, velocity_limit, velocity_window_secs, allowed_merchants, api_key_hash, created_at, updated_at, agent_pubkey) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![
                 agent_id,
                 max_cap_val,
@@ -988,7 +1367,8 @@ impl Db {
                 velocity_window_secs_val,
                 merchants,
                 hash,
-                now
+                now,
+                pubkey
             ],
         )?;
         Ok((
@@ -1033,7 +1413,7 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// H1: filter AND sort in SQL so LIMIT/OFFSET applies to the filtered,
+    /// Filter AND sort in SQL so LIMIT/OFFSET applies to the filtered,
     /// globally-sorted set. `sort`/`desc` are allowlisted (no user input is
     /// interpolated beyond validated identifiers).
     pub fn list_agents_paginated_filtered(
@@ -1071,7 +1451,7 @@ impl Db {
         };
         if let Some(needle) = filtered {
             // Use LIKE with ESCAPE to handle % and _ safely; lowercase comparison
-            // for case-insensitive. M9: escape backslash FIRST so \% / \_ / \\
+            // for case-insensitive. Escape backslash FIRST so \% / \_ / \\
             // round-trip correctly (a bare backslash query previously matched '%').
             let pattern = format!(
                 "%{}%",
@@ -1095,6 +1475,109 @@ impl Db {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![limit, offset], map_row)?;
             rows.collect()
+        }
+    }
+
+    /// Create a single-use challenge bound to one principal: 32 random bytes
+    /// plus a hex id derived from the same entropy. Returns `(id, challenge)`.
+    /// The row expires after `ttl_secs` and is consumed by
+    /// [`Db::take_challenge`].
+    pub fn create_challenge(
+        &self,
+        purpose: &str,
+        principal_id: &str,
+        ttl_secs: u64,
+    ) -> rusqlite::Result<(String, [u8; 32])> {
+        let mut raw = [0u8; 48];
+        getrandom::fill(&mut raw).map_err(|_| {
+            rusqlite::Error::InvalidParameterName("os randomness unavailable".into())
+        })?;
+        let (challenge_bytes, id_seed) = raw.split_at(32);
+        let id = hex::encode(id_seed);
+        let expires_at = unix_now().checked_add(ttl_secs).ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("ttl overflows the clock".into())
+        })?;
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO challenges (id, challenge, purpose, principal_id, expires_at, used) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![
+                id,
+                challenge_bytes,
+                purpose,
+                principal_id,
+                checked_i64(expires_at, "expires_at")?
+            ],
+        )?;
+        let challenge: [u8; 32] = challenge_bytes
+            .try_into()
+            .map_err(|_| rusqlite::Error::InvalidParameterName("challenge length".into()))?;
+        Ok((id, challenge))
+    }
+
+    /// Consume a challenge in ONE statement: the row is marked used and its
+    /// bytes returned only when the id is known, the row is fresh, unexpired,
+    /// was created for `purpose`, and belongs to `principal_id`. Every other
+    /// outcome is `None`, so reuse, expiry, purpose and principal mismatch all
+    /// fail closed.
+    pub fn take_challenge(
+        &self,
+        id: &str,
+        purpose: &str,
+        principal_id: &str,
+        now: u64,
+    ) -> Option<[u8; 32]> {
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "UPDATE challenges SET used=1 WHERE id=?1 AND used=0 AND expires_at>?2 AND purpose=?3 AND principal_id=?4 RETURNING challenge",
+            )
+            .ok()?;
+        let now_i64 = checked_i64(now, "now").ok()?;
+        let mut rows = stmt
+            .query(params![id, now_i64, purpose, principal_id])
+            .ok()?;
+        let challenge: Vec<u8> = match rows.next() {
+            Ok(Some(row)) => row.get(0).ok()?,
+            _ => return None,
+        };
+        <[u8; 32]>::try_from(challenge.as_slice()).ok()
+    }
+
+    /// Store a verified passkey. Returns `false` when the credential id is
+    /// already registered, `true` (with the row inserted) otherwise.
+    pub fn insert_passkey(&self, passkey: &PasskeyPrincipal) -> rusqlite::Result<bool> {
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO passkeys (principal_id, credential_id, public_key_spki, rp_id, origin, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                passkey.principal_id,
+                passkey.credential_id,
+                passkey.public_key_spki.as_slice(),
+                passkey.rp_id,
+                passkey.origin,
+                checked_i64(unix_now(), "created_at")?
+            ],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// Load a registered passkey by credential id (base64url, no padding).
+    pub fn get_passkey(&self, credential_id: &str) -> rusqlite::Result<Option<PasskeyPrincipal>> {
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT principal_id, credential_id, public_key_spki, rp_id, origin FROM passkeys WHERE credential_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![credential_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(PasskeyPrincipal {
+                principal_id: row.get(0)?,
+                credential_id: row.get(1)?,
+                public_key_spki: row.get(2)?,
+                rp_id: row.get(3)?,
+                origin: row.get(4)?,
+            }))
+        } else {
+            Ok(None)
         }
     }
 }

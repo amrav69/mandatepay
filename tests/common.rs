@@ -1,6 +1,10 @@
+#[allow(dead_code)]
+#[path = "support/passkey.rs"]
+pub mod passkey;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use mandatepay::{
-    app::{AppState, build_router},
+    app::{AppState, EnrollmentConfig, build_router_with_enrollment},
     gateway::Gateway,
     mandates::Authority,
     store::Db,
@@ -14,8 +18,25 @@ pub fn random_test_key() -> String {
 }
 
 pub fn test_app() -> (axum::Router, String) {
+    let (app, key, _) = approval_app();
+    (app, key)
+}
+
+pub fn fixture_router(state: Arc<AppState>) -> axum::Router {
+    passkey::register(&state.db);
+    build_router_with_enrollment(
+        state,
+        EnrollmentConfig {
+            rp_id: "localhost".into(),
+            origin: "http://localhost:8080".into(),
+            enroll_key: String::new(),
+        },
+    )
+}
+
+pub fn approval_app() -> (axum::Router, String, Db) {
     // Returns (router, master_key). Per-agent keys must be minted via
-    // ensure_agent_key() below; master does NOT authorize mandates/checkout (C1).
+    // ensure_agent_key() below; master does NOT authorize mandates/checkout.
     let api_key = random_test_key();
     let authority = Authority::from_seed([7u8; 32]);
     let db = Db::open(":memory:").expect("in-memory db");
@@ -27,13 +48,23 @@ pub fn test_app() -> (axum::Router, String) {
         api_key: api_key.clone(),
         max_mandate_cap: 100_000,
     });
-    (build_router(state), api_key)
+    let db = state.db.clone();
+    (fixture_router(state), api_key, db)
 }
 
-/// C1 helper: create `agent_id` via master-key POST /v1/agents and return its
+/// Create `agent_id` via master-key POST /v1/agents and return its
 /// per-agent key (shown once). If the agent already exists, rotates to obtain
 /// a fresh usable key.
 pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) -> String {
+    ensure_key_with_pubkey(app, master, agent_id, &passkey::public_key()).await
+}
+#[allow(dead_code)]
+pub async fn ensure_key_with_pubkey(
+    app: &axum::Router,
+    master: &str,
+    agent_id: &str,
+    pubkey: &str,
+) -> String {
     use axum::{body::Body, http::Request};
     use tower::util::ServiceExt;
     let resp = app
@@ -45,7 +76,7 @@ pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) 
                 .header("content-type", "application/json")
                 .header("x-api-key", master)
                 .body(Body::from(
-                    serde_json::json!({"agent_id": agent_id}).to_string(),
+                    serde_json::json!({"agent_id": agent_id,"agent_pubkey":pubkey}).to_string(),
                 ))
                 .unwrap(),
         )
@@ -60,6 +91,20 @@ pub async fn ensure_agent_key(app: &axum::Router, master: &str, agent_id: &str) 
     if let Some(k) = body["api_key"].as_str() {
         return k.to_string();
     }
+    let bound = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/v1/agents/{agent_id}/signing-key"))
+                .header("content-type", "application/json")
+                .header("x-api-key", master)
+                .body(Body::from(
+                    serde_json::json!({"agent_pubkey":pubkey}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), 204);
     let resp = app
         .clone()
         .oneshot(

@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use common::{ensure_agent_key, test_app};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower::util::ServiceExt;
 
 async fn post_raw(
@@ -42,7 +42,7 @@ async fn oversized_body_rejected_with_413() {
         post_raw(
             &app,
             Some(&agent_key),
-            "/v1/mandates",
+            "/v1/checkout",
             "application/json",
             body.into_bytes()
         )
@@ -59,7 +59,7 @@ async fn wrong_content_type_rejected_with_415() {
         post_raw(
             &app,
             Some(&agent_key),
-            "/v1/mandates",
+            "/v1/checkout",
             "text/plain",
             r#"{"agent_id":"a"}"#.into()
         )
@@ -87,46 +87,12 @@ async fn truncated_json_rejected_as_client_error() {
 }
 
 #[tokio::test]
-async fn replayed_checkout_returns_same_order() {
-    let (app, master) = test_app();
+async fn replayed_checkout_rejected_without_duplicate_order() {
+    let (app, master, db) = common::approval_app();
     let agent_key = ensure_agent_key(&app, &master, "adv-replay").await;
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/mandates")
-                .header("content-type", "application/json")
-                .header("x-api-key", &agent_key)
-                .body(Body::from(
-                    json!({
-                        "agent_id": "adv-replay",
-                        "merchant_id": "merchant-001",
-                        "currency": "INR",
-                        "max_amount_minor": 50000,
-                        "ttl_secs": 600
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mandate = body["mandate"].clone();
-    let sig = body["signature"].as_str().unwrap().to_string();
-    let payload = json!({
-        "mandate": mandate,
-        "signature": sig,
-        "amount_minor": 1000
-    })
-    .to_string();
+    let intent = common::passkey::approve(&db, "adv-replay", 50000);
+    let id = intent;
+    let payload = common::passkey::checkout(&id, 1000).to_string();
     let first = app
         .clone()
         .oneshot(
@@ -169,12 +135,10 @@ async fn replayed_checkout_returns_same_order() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(second_body["decision"], "ALLOW");
-    assert_eq!(second_body["order_id"].as_str().unwrap(), order_id);
-    assert!(
-        second_body["reason"]
-            .as_str()
-            .unwrap()
-            .contains("idempotent replay")
+    assert_eq!(second_body["decision"], "REJECT");
+    assert!(second_body["order_id"].is_null());
+    assert_eq!(
+        db.get_cached_order(&format!("c_{}", id.nonce)).unwrap(),
+        Some(order_id)
     );
 }

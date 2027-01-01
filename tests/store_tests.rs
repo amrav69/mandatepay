@@ -199,7 +199,7 @@ fn m5_pagination_filters_in_sql_not_memory() {
 
 #[test]
 fn h2_new_agent_defaults_are_unified() {
-    // H2 regression: first-touch defaults must equal the shared constants the
+    // First-touch defaults must equal the shared constants the
     // checkout fallback uses — no more 50k-vs-100k split by code path.
     use mandatepay::store::{
         DEFAULT_AGENT_MAX_CAP, DEFAULT_VELOCITY_LIMIT, DEFAULT_VELOCITY_WINDOW_SECS,
@@ -214,7 +214,7 @@ fn h2_new_agent_defaults_are_unified() {
 
 #[test]
 fn h1_sorted_pagination_reflects_global_order() {
-    // H1 regression: with more rows than the page, sort must apply before
+    // With more rows than the page, sort must apply before
     // LIMIT/OFFSET. sort-after-paginate returned the first N by id, sorted —
     // hiding the true top rows.
     let db = Db::open(":memory:").unwrap();
@@ -243,7 +243,7 @@ fn h1_sorted_pagination_reflects_global_order() {
 
 #[test]
 fn m9_like_backslash_escaped() {
-    // M9 regression: backslash in the query must match a literal backslash,
+    // Backslash in the query must match a literal backslash,
     // not act as an escape that rewrites the pattern.
     let db = Db::open(":memory:").unwrap();
     db.get_or_create_agent("m9\\one").unwrap();
@@ -315,7 +315,7 @@ fn h3_amount_as_i64_overflow_rejected_not_wrapped() {
 
 #[test]
 fn c3_agent_u64_to_i64_rejected_not_wrapped() {
-    // C3 regression: max_cap / velocity_window_secs above i64::MAX must error
+    // Max_cap / velocity_window_secs above i64::MAX must error
     // at the store layer (HTTP layer re-checks), never wrap negative.
     let db = Db::open(":memory:").unwrap();
     let overflow = i64::MAX as u64 + 1;
@@ -372,7 +372,7 @@ fn c3_agent_u64_to_i64_rejected_not_wrapped() {
 
 #[test]
 fn m4_u32_and_u64_bounds_checked_no_wrap() {
-    // M4: as u32 / as u64 on DB values that could be out of range must error, not wrap.
+    // As u32 / as u64 on DB values that could be out of range must error, not wrap.
     // Insert a row with velocity_limit = u32::MAX as i64 + 1 (out of range) via raw SQL, then read via get_agent_policy
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m4.db");
@@ -505,7 +505,7 @@ fn velocity_concurrent_check_refund_storm_never_exceeds_limit() {
 
 #[test]
 fn velocity_refund_targets_charged_window_not_current_window() {
-    // PORT 2b: charge in window A, roll to window B, refund A's start. Only
+    // Charge in window A, roll to window B, refund A's start. Only
     // A's count must drop; B stays untouched. Recomputing refund from the
     // current time would hit B (or nothing) and leave A at 2.
     let db = Db::open(":memory:").unwrap();
