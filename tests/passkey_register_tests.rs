@@ -123,6 +123,11 @@ fn registration_auth(rp: &str, flags: u8, credential: &[u8]) -> Vec<u8> {
     data.extend_from_slice(&[0u8; 16]);
     data.extend_from_slice(&(credential.len() as u16).to_be_bytes());
     data.extend_from_slice(credential);
+    let point = passkey();
+    data.extend_from_slice(&hex::decode("a5010203262001215820").unwrap());
+    data.extend_from_slice(&point[1..33]);
+    data.extend_from_slice(&[0x22, 0x58, 32]);
+    data.extend_from_slice(&point[33..]);
     data
 }
 

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1]
+
+### Security and reliability
+
+- The server requires an explicit `MANDATEPAY_API_KEY`. It no longer prints or saves a generated administrative secret.
+- Registration now checks the embedded ES256 credential key against the browser's SPKI. Existing stored passkeys are unchanged.
+- The agent uses its own API key and no longer loads the server's `.env` or rotates credentials. Set `MANDATEPAY_AGENT_API_KEY` in a clean agent shell. See the [quick start](README.md#quick-start) for provisioning.
+- Checkout now returns `PENDING` for uncertain gateway results. Keep the budget reserved and [reconcile offline](README.md#recover-an-uncertain-order) before retrying. Confirmed failures still release spend. Every committed nonce stays consumed.
+- Redacted internal and malformed-input errors, corrected order confirmation wording, and stabilized rate-limit tests across minute boundaries.
+- CI now checks both Rust packages, including core registration, passkey and checkout tests. Updated workspace dependencies including `serde_jcs` 0.4. Integers that cannot be represented faithfully in canonical JSON are rejected before signing.
+
 ## [0.2.0]
 
 ### Why v0.2

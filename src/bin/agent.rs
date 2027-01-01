@@ -70,49 +70,6 @@ fn fallback_proposal(budget: u64) -> Proposal {
     }
 }
 
-/// Exchange the master key for this agent's per-agent key (created once,
-/// rotated on subsequent runs since plaintext is shown only at creation).
-async fn ensure_agent_key(
-    http: &reqwest::Client,
-    server: &str,
-    master: &str,
-    agent_id: &str,
-    pubkey: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    if master.is_empty() {
-        return Err("MANDATEPAY_API_KEY (master) is required to obtain the per-agent key".into());
-    }
-    let resp: serde_json::Value = http
-        .post(format!("{server}/v1/agents"))
-        .header("X-API-Key", master)
-        .json(&json!({"agent_id": agent_id,"agent_pubkey":pubkey}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    if let Some(k) = resp["api_key"].as_str() {
-        return Ok(k.to_string());
-    }
-    http.put(format!("{server}/v1/agents/{agent_id}/signing-key"))
-        .header("X-API-Key", master)
-        .json(&json!({"agent_pubkey":pubkey}))
-        .send()
-        .await?
-        .error_for_status()?;
-    let resp: serde_json::Value = http
-        .post(format!("{server}/v1/agents/{agent_id}/rotate"))
-        .header("X-API-Key", master)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    resp["api_key"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "rotate did not return api_key".into())
-}
-
 async fn ask_llm(
     http: &reqwest::Client,
     base_url: &str,
@@ -163,29 +120,56 @@ async fn ask_llm(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Surface malformed .env files instead of silently ignoring them.
-    if let Err(e) = dotenvy::dotenv() {
-        let msg = e.to_string();
-        if !msg.contains("not found") && !msg.contains("No such") {
-            eprintln!("agent .env warning: {e}");
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::Signer;
+
+    // The server's .env and administrative secrets do not belong in this process.
+    for name in [
+        "MANDATEPAY_API_KEY",
+        "MANDATEPAY_ENROLL_KEY",
+        "MANDATEPAY_SEED",
+        "RAZORPAY_KEY_SECRET",
+        "TELEGRAM_BOT_TOKEN",
+    ] {
+        if std::env::var_os(name).is_some() {
+            return Err("start the agent in a clean shell without server credentials".into());
         }
     }
-
+    let seed: [u8; 32] = STANDARD
+        .decode(std::env::var("MANDATEPAY_AGENT_SEED")?.trim())?
+        .try_into()
+        .map_err(|_| "agent seed must be 32 bytes")?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let pubkey = STANDARD.encode(key.verifying_key().to_bytes());
+    match std::env::args_os().nth(1) {
+        Some(arg) if arg == "public-key" => {
+            println!("{pubkey}");
+            return Ok(());
+        }
+        Some(_) => return Err("usage: agent [public-key]".into()),
+        None => {}
+    }
+    let agent_key = std::env::var("MANDATEPAY_AGENT_API_KEY")
+        .map_err(|_| "MANDATEPAY_AGENT_API_KEY is required")?;
+    if agent_key.trim().is_empty() {
+        return Err("agent API key must not be blank".into());
+    }
+    let principal = std::env::var("MANDATEPAY_PRINCIPAL_ID")?;
     let server = env_or("MANDATEPAY_URL", "http://127.0.0.1:8080");
     let base_url = env_or("LLM_BASE_URL", "https://integrate.api.nvidia.com/v1");
     let model = env_or("LLM_MODEL", "nvidia/nemotron-3-super-120b-a12b");
-    let agent_id = env_or("AGENT_ID", "agent-llm-01");
     let goal = env_or(
         "AGENT_GOAL",
         "Buy a good pair of wired earphones from merchant-001 at a fair market price",
     );
     let budget: u64 = env_or("AGENT_BUDGET_MINOR", "50000")
         .parse()
-        .expect("AGENT_BUDGET_MINOR must be an integer");
+        .map_err(|_| "AGENT_BUDGET_MINOR must be an integer")?;
 
     let api_key = std::env::var("LLM_API_KEY").unwrap_or_default();
-    let gov_key = std::env::var("MANDATEPAY_API_KEY").unwrap_or_default();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
 
     println!("[agent] goal: {goal}");
     println!(
@@ -202,8 +186,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("[agent] model {model} responded in {ms} ms");
                 (p, ms)
             }
-            Err(e) => {
-                eprintln!("[agent] LLM call failed ({e}); falling back to deterministic proposal");
+            Err(_) => {
+                eprintln!("[agent] LLM call failed; falling back to deterministic proposal");
                 (fallback_proposal(budget), 0)
             }
         }
@@ -224,16 +208,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use ed25519_dalek::Signer;
-    let principal = std::env::var("MANDATEPAY_PRINCIPAL_ID")?;
-    let seed: [u8; 32] = STANDARD
-        .decode(std::env::var("MANDATEPAY_AGENT_SEED")?.trim())?
-        .try_into()
-        .map_err(|_| "agent seed must be 32 bytes")?;
-    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let pubkey = STANDARD.encode(key.verifying_key().to_bytes());
-    let agent_key = ensure_agent_key(&http, &server, &gov_key, &agent_id, &pubkey).await?;
     let now = mandatepay::mandates::unix_now();
     let cap = mandate_cap_for(&proposal);
     let intent: IntentResponse = http
@@ -272,10 +246,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .get(format!("{server}/v1/intents/{}", intent.intent_id))
                 .header("X-API-Key", &agent_key)
                 .send()
-                .await?
-                .error_for_status()?
+                .await
+                .map_err(|_| "intent status unavailable")?
+                .error_for_status()
+                .map_err(|_| "intent status rejected")?
                 .json()
-                .await?;
+                .await
+                .map_err(|_| "invalid intent status")?;
             match status.get("status").and_then(|v| v.as_str()) {
                 Some("approved") => {
                     return Ok::<String, Box<dyn std::error::Error>>(
@@ -319,6 +296,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .json()
         .await?;
 
+    if decision.decision == "ALLOW"
+        && !decision
+            .order_id
+            .as_deref()
+            .is_some_and(mandatepay::gateway::valid_order_id)
+    {
+        return Err("invalid gateway order confirmation".into());
+    }
     println!("[agent] decision: {}", decision.decision);
     println!("[agent] reason: {}", decision.reason);
     println!("[agent] gateway: {}", decision.gateway);
@@ -328,10 +313,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if decision.decision == "ALLOW" {
-        println!("[agent] purchase complete within bounded mandate");
+        println!("[agent] order created within approved limits; payment not confirmed");
         Ok(())
+    } else if decision.decision == "PENDING" {
+        eprintln!("[agent] order outcome unknown; contact the operator before retrying");
+        std::process::exit(3);
     } else {
-        eprintln!("[agent] purchase rejected; reporting honestly, not retrying");
+        eprintln!("[agent] order rejected");
         std::process::exit(1);
     }
 }

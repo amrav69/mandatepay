@@ -13,15 +13,18 @@ use mandatepay::{
 
 #[tokio::main]
 async fn main() {
-    // The agent loads the same .env file. Accept enrollment only from the server environment.
+    // Read the enrollment secret only from the server process environment.
     let enroll_key = parse_enroll_key();
-    // Malformed .env files were silently swallowed; surface parse errors.
-    // A missing file is fine (fresh clone / Docker), a malformed one is not.
-    if let Err(e) = dotenvy::dotenv() {
-        let msg = e.to_string();
-        if !msg.contains("not found") && !msg.contains("No such") {
-            eprintln!(".env parse warning: {e}");
-        }
+    if let Err(e) = dotenvy::dotenv()
+        && !e.not_found()
+    {
+        eprintln!("could not load .env; check file format and permissions");
+        std::process::exit(1);
+    }
+    let api_key = resolve_api_key();
+    if api_key.is_empty() {
+        eprintln!("MANDATEPAY_API_KEY is required");
+        std::process::exit(1);
     }
     tracing_subscriber::fmt()
         .json()
@@ -41,7 +44,6 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let api_key = resolve_api_key();
     if enroll_key.is_empty() {
         tracing::warn!("MANDATEPAY_ENROLL_KEY is not set; passkey registration is disabled");
     }

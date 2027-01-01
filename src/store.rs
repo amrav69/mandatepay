@@ -369,17 +369,92 @@ impl Db {
              WHERE mandate_id=?1 AND status='pending'",
             [id],
         )?;
+        if failed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Self::release_spend(&tx, id, agent)?;
+        tx.commit()
+    }
+
+    fn release_spend(tx: &Connection, id: &str, agent: &str) -> rusqlite::Result<()> {
         let released = tx.execute(
             "UPDATE spend SET released=1 WHERE cart_id=?1 AND released=0",
             [id],
         )?;
-        if failed != 1 || released != 1 {
+        if released != 1 {
             return Err(rusqlite::Error::InvalidQuery);
         }
         tx.execute(
             "UPDATE agent_velocity SET count=count-1 WHERE count>0 AND agent_id=?1
              AND window_start=(SELECT window_start FROM spend WHERE cart_id=?2)",
             params![agent, id],
+        )?;
+        Ok(())
+    }
+
+    /// Keep spend charged when the network cannot confirm the order outcome.
+    pub(crate) fn mark_unknown(&self, cart: &str) -> rusqlite::Result<()> {
+        let conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if conn.execute(
+            "UPDATE orders SET status='unknown' WHERE mandate_id=?1 AND status='pending'",
+            [cart],
+        )? != 1
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    /// Resolve an uncertain order offline after checking the gateway receipt.
+    /// None means the operator confirmed no order exists. A crashed pending
+    /// request must be at least five minutes old and the server stopped.
+    pub fn reconcile_order(
+        &self,
+        cart: &str,
+        amount: u64,
+        confirmed_order: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let cutoff = unix_now()
+            .checked_sub(300)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let agent: String = tx.query_row(
+            "SELECT i.agent_id FROM orders o JOIN spend s ON s.cart_id=o.mandate_id
+             JOIN intents i ON i.id=s.intent_id
+             WHERE o.mandate_id=?1 AND o.amount=?2 AND s.amount_paise=?2 AND s.released=0
+             AND (o.status='unknown' OR (o.status='pending' AND o.created_at<=?3))",
+            params![
+                cart,
+                checked_i64(amount, "amount")?,
+                checked_i64(cutoff, "cutoff")?
+            ],
+            |row| row.get(0),
+        )?;
+        let (status, order) = match confirmed_order {
+            Some(id) if crate::gateway::valid_order_id(id) => ("completed", id),
+            Some(_) => return Err(rusqlite::Error::InvalidQuery),
+            None => {
+                Self::release_spend(&tx, cart, &agent)?;
+                ("failed", "__FAILED__")
+            }
+        };
+        if tx.execute(
+            "UPDATE orders SET status=?1, order_id=?2 WHERE mandate_id=?3
+             AND (?1='failed' OR NOT EXISTS (SELECT 1 FROM orders WHERE order_id=?2))",
+            params![status, order, cart],
+        )? != 1
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let payload =
+            serde_json::json!({"cart_id":cart,"amount_minor":amount,"order_id":confirmed_order});
+        Self::append_decision(
+            &tx,
+            "offline/reconcile",
+            "RECONCILED",
+            status,
+            &payload.to_string(),
         )?;
         tx.commit()
     }
@@ -657,52 +732,49 @@ impl Db {
         // threads; the transaction serializes at SQLite level (no chain fork).
         let mut conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let result: rusqlite::Result<()> = (|| {
-            let ts = unix_now() as i64;
-            // Empty table (genesis) -> ""; real DB errors propagate (M-prev_hash).
-            let prev_hash: String = match tx.query_row(
-                "SELECT audit_hash FROM decisions ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            ) {
-                Ok(h) => h,
-                Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
-                Err(e) => return Err(e),
-            };
-            let mut hasher = Sha256::new();
-            hasher.update(prev_hash.as_bytes());
-            hasher.update(b"|");
-            hasher.update(endpoint.as_bytes());
-            hasher.update(b"|");
-            hasher.update(decision.as_bytes());
-            hasher.update(b"|");
-            hasher.update(reason.as_bytes());
-            hasher.update(b"|");
-            hasher.update(payload.as_bytes());
-            hasher.update(b"|");
-            hasher.update(ts.to_be_bytes());
-            let audit_hash = hex::encode(hasher.finalize());
-            tx.execute(
-                "INSERT INTO decisions (ts, endpoint, decision, reason, payload, audit_hash, prev_hash)
+        Self::append_decision(&tx, endpoint, decision, reason, payload)?;
+        tx.commit()
+    }
+
+    fn append_decision(
+        tx: &Connection,
+        endpoint: &str,
+        decision: &str,
+        reason: &str,
+        payload: &str,
+    ) -> rusqlite::Result<()> {
+        let ts = unix_now() as i64;
+        // Empty table (genesis) -> ""; real DB errors propagate (M-prev_hash).
+        let prev_hash: String = match tx.query_row(
+            "SELECT audit_hash FROM decisions ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(h) => h,
+            Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(endpoint.as_bytes());
+        hasher.update(b"|");
+        hasher.update(decision.as_bytes());
+        hasher.update(b"|");
+        hasher.update(reason.as_bytes());
+        hasher.update(b"|");
+        hasher.update(payload.as_bytes());
+        hasher.update(b"|");
+        hasher.update(ts.to_be_bytes());
+        let audit_hash = hex::encode(hasher.finalize());
+        tx.execute(
+            "INSERT INTO decisions (ts, endpoint, decision, reason, payload, audit_hash, prev_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    ts, endpoint, decision, reason, payload, audit_hash, prev_hash
-                ],
-            )?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => tx.commit().map_err(|e| {
-                tracing::error!(error = %e, "failed to commit record_decision transaction");
-                e
-            }),
-            Err(e) => {
-                // Dropping `tx` without commit rolls back automatically; log explicitly.
-                tracing::error!(error = %e, "record_decision failed, transaction rolled back");
-                drop(tx);
-                Err(e)
-            }
-        }
+            params![
+                ts, endpoint, decision, reason, payload, audit_hash, prev_hash
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn try_claim_nonce(&self, nonce: &str) -> rusqlite::Result<bool> {
@@ -931,10 +1003,8 @@ impl Db {
 
     /// Atomic pending reservation claimed *before* gateway call.
     /// Returns true if reservation succeeded (we own the mandate), false if another request already holds it.
-    // TODO(phase3): a stale pending row (crash between reserve and
-    // finalize/clear) blocks its mandate_id forever. That failure mode is
-    // fail-closed (it cannot double-charge) but needs reclaim logic, and
-    // reclaim must not ship without a gateway idempotency key.
+    // Legacy reservations without a spend record require manual verification.
+    // The offline reconciliation command handles signed carts only.
     pub fn try_reserve_order(&self, mandate_id: &str, amount: u64) -> rusqlite::Result<bool> {
         if amount > i64::MAX as u64 {
             return Err(rusqlite::Error::InvalidParameterName(
@@ -955,8 +1025,12 @@ impl Db {
         order_id: &str,
     ) -> rusqlite::Result<()> {
         let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::gateway::valid_order_id(order_id) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let changed=conn.execute(
-            "UPDATE orders SET order_id = ?1, status = 'completed' WHERE mandate_id = ?2 AND status = 'pending'",
+            "UPDATE orders SET order_id = ?1, status = 'completed' WHERE mandate_id = ?2 AND status = 'pending'
+             AND NOT EXISTS (SELECT 1 FROM orders WHERE order_id=?1)",
             params![order_id, mandate_id],
         )?;
         if changed != 1 {
@@ -1412,12 +1486,20 @@ impl Db {
     /// with the same id inherits old nonce/order blocks (replay-safe) but gets a fresh
     /// velocity window and must rotate to obtain a new key.
     pub fn delete_agent(&self, agent_id: &str) -> rusqlite::Result<bool> {
-        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = conn.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
-        conn.execute(
-            "DELETE FROM agent_velocity WHERE agent_id = ?1",
+        // Revoke credentials immediately. Keep any window with outstanding
+        // spend so a late refund cannot subtract from a replacement's usage.
+        let mut conn = self.0.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
+        tx.execute(
+            "DELETE FROM agent_velocity WHERE agent_id = ?1 AND NOT EXISTS (
+              SELECT 1 FROM spend s JOIN intents i ON i.id=s.intent_id
+              JOIN orders o ON o.mandate_id=s.cart_id
+              WHERE i.agent_id=?1 AND s.window_start=agent_velocity.window_start
+              AND s.released=0 AND o.status IN ('pending','unknown'))",
             params![agent_id],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 

@@ -15,7 +15,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     # Hung tarpaulin/eval can no longer burn 6h of runner time.
-    timeout-minutes: 30
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -30,21 +30,26 @@ jobs:
 
       - name: Format
         timeout-minutes: 5
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
         timeout-minutes: 10
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Tests
         timeout-minutes: 15
-        run: cargo test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --color never | tee "$RUNNER_TEMP/tests.log"
+          awk '/^test result: ok[.]/{passed += $4; ignored += $8}
+               END {print passed, "tests passed,", ignored, "ignored"; exit (passed < 212 || ignored > 0)}' "$RUNNER_TEMP/tests.log"
 
       - name: Coverage
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           cargo install cargo-tarpaulin --locked
-          cargo tarpaulin --out Xml --fail-under 60
+          cargo tarpaulin --workspace --out Xml --fail-under 60
 
       - name: Audit
         timeout-minutes: 10

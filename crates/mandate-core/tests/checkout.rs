@@ -212,7 +212,13 @@ fn zero_quantity_item() {
 fn overflowing_line_items() {
     let mut w = world();
     w.cart.items[0].qty = u32::MAX;
-    w.cart.items[0].unit_price_minor = u64::MAX;
+    // Both factors must serialize before the multiplication can be tested.
+    w.cart.items[0].unit_price_minor = serde_jcs::MAX_SAFE_INTEGER;
+    assert!(
+        serde_jcs::MAX_SAFE_INTEGER
+            .checked_mul(u64::from(u32::MAX))
+            .is_none()
+    );
     resign(&mut w);
     assert_eq!(run(&w, 0), Err(Reject::CartTotal));
 }
@@ -264,4 +270,11 @@ fn errors_never_leak_policy_numbers() {
     for r in [Reject::OverCap, Reject::OverBudget, Reject::Merchant] {
         assert!(!r.to_string().chars().any(|c| c.is_ascii_digit()));
     }
+}
+
+#[test]
+fn unrepresentable_price_cannot_be_signed() {
+    let mut w = world();
+    w.cart.items[0].unit_price_minor = u64::MAX;
+    assert_eq!(cart_bytes(&w.cart), Err(Reject::Malformed));
 }

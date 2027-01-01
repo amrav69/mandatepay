@@ -46,8 +46,8 @@ fn b64u(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Registration auth data: rpIdHash || flags || counter || aaguid(||cred||tail).
-fn registration_auth(rp: &str, flags: u8, credential: &[u8], tail: &[u8]) -> Vec<u8> {
+/// Registration auth data: rpIdHash || flags || counter || aaguid || length || credential id || COSE key.
+fn registration_auth(rp: &str, flags: u8, credential: &[u8]) -> Vec<u8> {
     let rp_hash: [u8; 32] = Sha256::digest(rp.as_bytes()).into();
     let mut data = rp_hash.to_vec();
     data.push(flags);
@@ -55,7 +55,11 @@ fn registration_auth(rp: &str, flags: u8, credential: &[u8], tail: &[u8]) -> Vec
     data.extend_from_slice(&[0u8; 16]);
     data.extend_from_slice(&(credential.len() as u16).to_be_bytes());
     data.extend_from_slice(credential);
-    data.extend_from_slice(tail);
+    let point = passkey().verifying_key().to_sec1_point(false);
+    data.extend_from_slice(&hex::decode("a5010203262001215820").unwrap());
+    data.extend_from_slice(&point.as_bytes()[1..33]);
+    data.extend_from_slice(&[0x22, 0x58, 32]);
+    data.extend_from_slice(&point.as_bytes()[33..]);
     data
 }
 
@@ -129,13 +133,13 @@ fn response_of(
     }
 }
 
-/// The good registration, with a few trailing bytes after the credential id.
+/// The good registration, with the matching authenticator key.
 fn valid_registration() -> RegistrationInput {
     let client_json = client_data(&CHALLENGE, "webauthn.create", ORIGIN, None);
     response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UP | UV | AT, b"CRED-001", &[0x69, 0x2D]),
+        &registration_auth(RP_ID, UP | UV | AT, b"CRED-001"),
         &client_json,
         Some(&passkey()),
     )
@@ -220,7 +224,7 @@ fn wrong_rp_id_hash_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth("evil.example", UP | UV | AT, b"CRED-001", &[0x69, 0x2D]),
+        &registration_auth("evil.example", UP | UV | AT, b"CRED-001"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -232,7 +236,7 @@ fn missing_up_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UV | AT, b"CRED-001", &[]),
+        &registration_auth(RP_ID, UV | AT, b"CRED-001"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -244,7 +248,7 @@ fn missing_uv_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UP | AT, b"CRED-001", &[]),
+        &registration_auth(RP_ID, UP | AT, b"CRED-001"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -256,7 +260,7 @@ fn missing_at_flag_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UP | UV, b"CRED-001", &[]),
+        &registration_auth(RP_ID, UP | UV, b"CRED-001"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -268,7 +272,7 @@ fn credential_id_mismatch_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UP | UV | AT, b"OTHER-009", &[]),
+        &registration_auth(RP_ID, UP | UV | AT, b"OTHER-009"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -279,7 +283,7 @@ fn credential_id_mismatch_fails() {
 fn credential_length_past_end_fails() {
     let mut reg = valid_registration();
     let mut auth = URL_SAFE_NO_PAD.decode(&reg.authenticator_data).unwrap();
-    auth[53] = 0x01; // L = 500, far past the end of this ~66-byte buffer.
+    auth[53] = 0x01; // L = 500, far past the end of this registration buffer.
     auth[54] = 0xF4;
     reg.authenticator_data = b64u(&auth);
     assert_eq!(run(&reg).err(), Some(Reject::Approval));
@@ -302,7 +306,7 @@ fn garbage_spki_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         CRED_ID,
-        &registration_auth(RP_ID, UP | UV | AT, b"CRED-001", &[]),
+        &registration_auth(RP_ID, UP | UV | AT, b"CRED-001"),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         None,
     );
@@ -321,7 +325,7 @@ fn empty_credential_id_fails() {
     let reg = response_of(
         PRINCIPAL_ID,
         "",
-        &registration_auth(RP_ID, UP | UV | AT, b"", &[]),
+        &registration_auth(RP_ID, UP | UV | AT, b""),
         &client_data(&CHALLENGE, "webauthn.create", ORIGIN, None),
         Some(&passkey()),
     );
@@ -378,4 +382,41 @@ fn registered_principal_verifies_an_assertion() {
             cart_nonce: "n_cart_1".into()
         })
     );
+}
+
+#[test]
+fn different_valid_spki_is_rejected() {
+    let mut reg = valid_registration();
+    reg.public_key_spki = b64u(&spki(&SigningKey::from_bytes(&[8; 32].into()).unwrap()));
+    assert_eq!(run(&reg).err(), Some(Reject::Approval));
+}
+
+#[test]
+fn missing_truncated_or_wrong_algorithm_cose_is_rejected() {
+    let mut reg = valid_registration();
+    let original = URL_SAFE_NO_PAD.decode(&reg.authenticator_data).unwrap();
+    let start = original.len() - 77;
+    for n in start..original.len() {
+        reg.authenticator_data = b64u(&original[..n]);
+        assert_eq!(run(&reg).err(), Some(Reject::Approval));
+    }
+    let mut auth = original;
+    auth[start + 4] = 0x27;
+    reg.authenticator_data = b64u(&auth);
+    assert_eq!(run(&reg).err(), Some(Reject::Approval));
+}
+
+#[test]
+fn registration_extensions_require_one_flagged_map() {
+    let mut reg = valid_registration();
+    let mut auth = URL_SAFE_NO_PAD.decode(&reg.authenticator_data).unwrap();
+    auth.extend_from_slice(&[0xa1, 0x61, b'x', 1]);
+    reg.authenticator_data = b64u(&auth);
+    assert_eq!(run(&reg).err(), Some(Reject::Approval));
+    auth[32] |= 0x80;
+    reg.authenticator_data = b64u(&auth);
+    assert!(run(&reg).is_ok());
+    auth.push(0);
+    reg.authenticator_data = b64u(&auth);
+    assert_eq!(run(&reg).err(), Some(Reject::Approval));
 }
