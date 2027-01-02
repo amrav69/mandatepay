@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           cargo test --workspace --locked --color never | tee "$RUNNER_TEMP/tests.log"
           awk '/^test result: ok[.]/{passed += $4; ignored += $8}
-               END {print passed, "tests passed,", ignored, "ignored"; exit (passed < 212 || ignored > 0)}' "$RUNNER_TEMP/tests.log"
+               END {print passed, "tests passed,", ignored, "ignored"; exit (passed < 229 || ignored > 0)}' "$RUNNER_TEMP/tests.log"
 
       - name: Coverage
         timeout-minutes: 25

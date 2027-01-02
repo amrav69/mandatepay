@@ -87,6 +87,59 @@ signs the cart and submits checkout automatically. Look for `ALLOW`, the
 mock gateway and an order ID. Choosing **Reject** stops the agent before
 checkout. An order ID confirms order creation only.
 
+## Use an MCP agent (Codex or another stdio client)
+
+Follow steps 1–3 above with the mock gateway. Skip the final interactive
+`cargo run --bin agent` command. Build with `cargo build --locked --bin agent`.
+The MCP server is the same executable with one argument, `mcp`. It speaks
+newline-delimited JSON-RPC over stdio (MCP 2025-06-18).
+
+**Set up private approval delivery first.** The MCP client never receives
+the approval URL or intent ID. Configure the server's optional
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for a private test chat on
+the human's device. Use a registered passkey and a reachable HTTPS origin.
+If delivery fails, the request stays pending until it expires after ten
+minutes. Use the interactive agent above for terminal-only approval.
+
+Example Codex config in your personal config.toml (replace the path):
+
+```toml
+[mcp_servers.mandatepay]
+command = 'C:\Projects\mandatepay\target\debug\agent.exe'
+args = ["mcp"]
+env_vars = ["MANDATEPAY_AGENT_SEED", "MANDATEPAY_AGENT_API_KEY", "MANDATEPAY_PRINCIPAL_ID", "MANDATEPAY_URL", "AGENT_BUDGET_MINOR"]
+```
+
+Use an isolated environment and a trusted client. Keep secrets out of
+prompts, version control and client logs. Only the adapter needs the agent
+credentials. Prefer a dedicated launcher that injects them into the child
+process when the client can run shell commands. Never give it server
+credentials. Use a trusted HTTPS origin or loopback HTTP (default
+`http://127.0.0.1:8080`). The default per-request ceiling is 50000 paise.
+
+Try asking the agent:
+
+> Request approval for one pair of wired earphones at merchant-001 for
+> 30000 paise. Tell me when the request is pending. After I confirm on
+> my phone, check its status and submit once if approved.
+
+1. `request_approval` takes `item`, `merchant_id` and positive integer
+   `amount_minor` (INR paise). It returns a session-local handle.
+2. `approval_status` takes only `handle`. The human approves the merchant,
+   spending cap and expiry independently. The model cannot sign that approval.
+3. `checkout` takes only `handle`. The adapter signs the original single-item
+   cart. Order creation does **not** confirm payment, shipping or settlement.
+
+Each child process supports one purchase. Keep it running through approval.
+Restart only for a deliberately new purchase. A restart loses the handle
+and does not cancel an existing intent or release reserved spend. If
+checkout is uncertain, stop and reconcile the order before trying again.
+The adapter does not search a product catalog or verify merchant prices.
+
+Run `cargo test --locked --test mcp_agent` with Telegram credentials unset.
+These tests use an in-memory ledger, a simulated passkey and an isolated
+HTTP server. They require neither a model subscription nor external delivery.
+
 ## Dashboard access
 
 Open [the local dashboard](http://localhost:8080/) or your HTTPS origin.
