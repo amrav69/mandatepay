@@ -113,10 +113,147 @@ async fn injected_gateway_error_leaves_no_trace() {
 
 #[tokio::test]
 async fn injected_gateway_timeout_leaves_no_trace() {
-    gateway_failure_mode_leaves_no_trace(FailureMode::Timeout, "fail-timeout").await;
+    uncertain_order(FailureMode::Timeout, None).await;
 }
 
 #[tokio::test]
 async fn injected_malformed_body_leaves_no_trace() {
-    gateway_failure_mode_leaves_no_trace(FailureMode::MalformedBody, "fail-malformed").await;
+    uncertain_order(FailureMode::MalformedBody, Some("order_remote")).await;
+}
+
+// No completed order is reported on an ambiguous reply. Keep the original
+// test names for CI continuity, but retain the reservation for reconciliation.
+async fn uncertain_order(mode: FailureMode, remote: Option<&str>) {
+    let (app, state, master) = failing_app(mode);
+    let agent = "uncertain";
+    let key = ensure_agent_key(&app, &master, agent).await;
+    let db = &state.db;
+    let intent = common::passkey::approve(db, agent, 50000);
+    let cart = common::passkey::cart(&intent, 50000, "first");
+    let payload = common::passkey::signed(&intent, &cart);
+    let reply = checkout_once(&app, &key, payload.clone()).await;
+    assert_eq!(reply["decision"], "PENDING");
+    assert!(reply["order_id"].is_null());
+    assert_eq!(
+        db.get_order_status(&cart.cart_id).unwrap().unwrap().1,
+        "unknown"
+    );
+    assert!(db.get_cached_order(&cart.cart_id).unwrap().is_none());
+    assert_eq!(db.velocity_count(agent).unwrap(), 1);
+    assert!(!db.try_claim_nonce(&cart.nonce).unwrap());
+    let fresh = common::passkey::cart(&intent, 1, "fresh");
+    let request = Request::post("/v1/checkout")
+        .header("x-api-key", &key)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            common::passkey::signed(&intent, &fresh).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(request).await.unwrap().status(), 400);
+    assert!(db.get_order_status(&fresh.cart_id).unwrap().is_none());
+    assert!(db.reconcile_order(&cart.cart_id, 49999, remote).is_err());
+    assert!(db.reconcile_order(&cart.cart_id, 50000, Some("")).is_err());
+    db.reconcile_order(&cart.cart_id, 50000, remote).unwrap();
+    assert!(db.reconcile_order(&cart.cart_id, 50000, None).is_err());
+    assert_eq!(
+        db.get_cached_order(&cart.cart_id).unwrap().as_deref(),
+        remote
+    );
+    assert_eq!(
+        db.velocity_count(agent).unwrap(),
+        i64::from(remote.is_some())
+    );
+    assert!(db.verify_chain().unwrap());
+    assert_eq!(db.stats().unwrap().total, 2);
+    if remote.is_none() {
+        assert_eq!(
+            checkout_once(&app, &key, payload).await["decision"],
+            "REJECT"
+        );
+        let retry = common::passkey::signed(&intent, &fresh);
+        assert_eq!(
+            checkout_once(&app, &key, retry).await["decision"],
+            "PENDING"
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_refund_preserves_replacement_agent_usage() {
+    let (app, state, master) = failing_app(FailureMode::MalformedBody);
+    let agent = "replacement";
+    let key = ensure_agent_key(&app, &master, agent).await;
+    let db = &state.db;
+    let intent = common::passkey::approve(db, agent, 50000);
+    let cart = common::passkey::cart(&intent, 900, "old");
+    assert_eq!(
+        checkout_once(&app, &key, common::passkey::signed(&intent, &cart)).await["decision"],
+        "PENDING"
+    );
+    assert!(db.delete_agent(agent).unwrap());
+    assert!(db.intent_agent(&key).is_none());
+    let _new = ensure_agent_key(&app, &master, agent).await;
+    assert!(db.check_velocity(agent).unwrap().allowed);
+    assert_eq!(db.velocity_count(agent).unwrap(), 2);
+    db.reconcile_order(&cart.cart_id, 900, None).unwrap();
+    assert_eq!(db.velocity_count(agent).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn restart_recovery_requires_stale_hold_and_can_only_commit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mandatepay.db");
+    let file = path.to_str().unwrap();
+    {
+        let db = Db::open(file).unwrap();
+        let master = common::random_test_key();
+        let app = common::fixture_router(Arc::new(AppState {
+            db: db.clone(),
+            authority: Authority::from_seed([7; 32]),
+            gateway: Gateway::failing_for_tests(FailureMode::Pending),
+            api_key: master.clone(),
+            max_mandate_cap: 100000,
+        }));
+        let key = ensure_agent_key(&app, &master, "crash").await;
+        let i = common::passkey::approve(&db, "crash", 50000);
+        let c = common::passkey::cart(&i, 1000, "crash");
+        let payload = common::passkey::signed(&i, &c);
+        // Cancel while the gateway future is pending, after reservation committed.
+        let request = checkout_once(&app, &key, payload);
+        tokio::pin!(request);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            db.get_order_status("c_crash").unwrap().unwrap().1,
+            "pending"
+        );
+    }
+    let db = Db::open(file).unwrap();
+    assert!(db.reconcile_order("c_crash", 1000, None).is_err());
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute(
+            "UPDATE orders SET created_at=1 WHERE mandate_id='c_crash'",
+            [],
+        )
+        .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles = [Some("order_verified"), None].map(|outcome| {
+        let db = Db::open(file).unwrap();
+        let start = barrier.clone();
+        std::thread::spawn(move || {
+            start.wait();
+            db.reconcile_order("c_crash", 1000, outcome)
+        })
+    });
+    assert_eq!(
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(Result::is_ok)
+            .count(),
+        1
+    );
+    assert_eq!(db.stats().unwrap().total, 1);
+    assert!(db.verify_chain().unwrap());
 }

@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::{
     auth::{extract_api_key, verify_api_key},
     error::AppError,
-    gateway::Gateway,
+    gateway::{Gateway, GatewayError},
     mandates::{self, Authority, Mandate},
     store::Db,
 };
@@ -294,28 +294,42 @@ pub async fn checkout(
         &req.cart_signature,
     )?;
     // No database lock or open transaction crosses this await.
-    let (reason, order_id) = if let Some(reason) = rejection {
-        (reason, None)
+    let (label, reason, order_id) = if let Some(reason) = rejection {
+        ("REJECT", reason, None)
     } else {
         match state.gateway.create_order(&mandate, cart.total_minor).await {
             Ok(order)
-                if !order.id.is_empty()
+                if crate::gateway::valid_order_id(&order.id)
+                    && order.entity == "order"
+                    && order.status == "created"
                     && order.amount == cart.total_minor
                     && order.currency == cart.currency =>
             {
-                state.db.finalize_reserved_order(&cart.cart_id, &order.id)?;
-                ("cart checks passed and order created", Some(order.id))
+                match state.db.finalize_reserved_order(&cart.cart_id, &order.id) {
+                    Ok(()) => (
+                        "ALLOW",
+                        "cart checks passed and order created",
+                        Some(order.id),
+                    ),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        state.db.mark_unknown(&cart.cart_id)?;
+                        ("PENDING", "gateway outcome unknown", None)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(
+                GatewayError::Declined | GatewayError::NotConfigured | GatewayError::Internal(_),
+            ) => {
+                state.db.fail_cart(&cart.cart_id, &row.agent_id)?;
+                ("REJECT", "gateway rejected", None)
             }
             _ => {
-                state.db.fail_cart(&cart.cart_id, &row.agent_id)?;
-                ("gateway rejected", None)
+                // Never return spend to the agent while a remote order may exist.
+                state.db.mark_unknown(&cart.cart_id)?;
+                ("PENDING", "gateway outcome unknown", None)
             }
         }
-    };
-    let label = if order_id.is_some() {
-        "ALLOW"
-    } else {
-        "REJECT"
     };
     state.db.record_decision(
         "/v1/checkout",
@@ -465,7 +479,7 @@ pub async fn verify_mandate(
         Ok(()) => Ok(Json(
             json!({"valid": true, "reason": "signature verifies against mandate authority"}),
         )),
-        Err(e) => Ok(Json(json!({"valid": false, "reason": e.to_string()}))),
+        Err(_) => Ok(Json(json!({"valid": false, "reason": "rejected"}))),
     }
 }
 
@@ -1388,8 +1402,22 @@ pub fn build_router_with_enrollment(state: Arc<AppState>, config: EnrollmentConf
         .route("/v1/verify", post(verify_mandate))
         .merge(master_protected)
         .merge(enroll_protected)
+        .layer(axum::middleware::map_response(redact_extractor_error))
         .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(state)
+}
+
+// Axum's default extractor errors may echo user-supplied JSON or query values.
+async fn redact_extractor_error(response: axum::response::Response) -> axum::response::Response {
+    if response.status().is_client_error()
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"))
+    {
+        return (response.status(), Json(json!({"error":"request rejected"}))).into_response();
+    }
+    response
 }
 
 #[cfg(test)]
