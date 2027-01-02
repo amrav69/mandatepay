@@ -1,3 +1,5 @@
+#[path = "agent/mcp.rs"]
+mod mcp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Instant;
@@ -118,10 +120,98 @@ async fn ask_llm(
     Ok((proposal, elapsed))
 }
 
+type Failure = Box<dyn std::error::Error>;
+struct Agent {
+    http: reqwest::Client,
+    server: String,
+    principal: String,
+    pubkey: String,
+    key: ed25519_dalek::SigningKey,
+    agent_key: String,
+}
+
+impl Agent {
+    async fn request(&self, proposal: &Proposal) -> Result<IntentResponse, Failure> {
+        let now = mandatepay::mandates::unix_now();
+        let cap = mandate_cap_for(proposal);
+        let intent: IntentResponse = self
+            .http
+            .post(format!("{}/v1/intents", self.server))
+            .header("X-API-Key", &self.agent_key)
+            .json(&mandate_core::IntentMandate {
+                version: mandate_core::VERSION,
+                intent_id: String::new(),
+                principal_id: self.principal.clone(),
+                agent_pubkey: self.pubkey.clone(),
+                merchants: vec![proposal.merchant_id.clone()],
+                currency: mandate_core::CURRENCY.into(),
+                per_order_cap_minor: cap,
+                total_budget_minor: cap,
+                issued_at: now,
+                expires_at: now.checked_add(600).ok_or("invalid expiry")?,
+                nonce: mandatepay::mandates::try_new_token("nonce_", 16)?,
+            })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        Ok(intent)
+    }
+    async fn checkout(
+        &self,
+        proposal: Proposal,
+        intent_id: &str,
+        intent_hash: String,
+    ) -> Result<CheckoutResponse, Failure> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ed25519_dalek::Signer;
+        let cart = mandate_core::CartMandate {
+            version: mandate_core::VERSION,
+            intent_hash,
+            cart_id: mandatepay::mandates::try_new_token("cart_", 16)?,
+            merchant_id: proposal.merchant_id.clone(),
+            items: vec![mandate_core::CartItem {
+                sku: proposal.item.clone(),
+                name: proposal.item,
+                qty: 1,
+                unit_price_minor: proposal.amount_minor,
+            }],
+            currency: mandate_core::CURRENCY.into(),
+            total_minor: proposal.amount_minor,
+            created_at: mandatepay::mandates::unix_now(),
+            nonce: mandatepay::mandates::try_new_token("cart_nonce_", 16)?,
+        };
+        let signature =
+            STANDARD.encode(self.key.sign(&mandate_core::cart_bytes(&cart)?).to_bytes());
+        let decision: CheckoutResponse = self
+            .http
+            .post(format!("{}/v1/checkout", self.server))
+            .header("X-API-Key", &self.agent_key)
+            .json(&json!({"intent_id":intent_id,"cart":cart,"cart_signature":signature}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if decision.decision == "ALLOW"
+            && !decision
+                .order_id
+                .as_deref()
+                .is_some_and(mandatepay::gateway::valid_order_id)
+        {
+            return Err("invalid gateway order confirmation".into());
+        }
+
+        Ok(decision)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use ed25519_dalek::Signer;
 
     // The server's .env and administrative secrets do not belong in this process.
     for name in [
@@ -141,14 +231,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "agent seed must be 32 bytes")?;
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let pubkey = STANDARD.encode(key.verifying_key().to_bytes());
-    match std::env::args_os().nth(1) {
+    let mcp_mode = match std::env::args_os().nth(1) {
         Some(arg) if arg == "public-key" => {
             println!("{pubkey}");
             return Ok(());
         }
-        Some(_) => return Err("usage: agent [public-key]".into()),
-        None => {}
-    }
+        Some(arg) if arg == "mcp" && std::env::args_os().len() == 2 => true,
+        Some(_) => return Err("usage: agent [public-key|mcp]".into()),
+        None => false,
+    };
     let agent_key = std::env::var("MANDATEPAY_AGENT_API_KEY")
         .map_err(|_| "MANDATEPAY_AGENT_API_KEY is required")?;
     if agent_key.trim().is_empty() {
@@ -171,6 +262,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
+    let agent = Agent {
+        http,
+        server,
+        principal,
+        pubkey,
+        key,
+        agent_key,
+    };
+    if mcp_mode {
+        return mcp::serve(agent, budget).await;
+    }
     println!("[agent] goal: {goal}");
     println!(
         "[agent] budget: {budget} minor (₹{:.2})",
@@ -181,7 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[agent] LLM_API_KEY missing -> deterministic fallback proposal");
         (fallback_proposal(budget), 0)
     } else {
-        match ask_llm(&http, &base_url, &model, &api_key, &goal, budget).await {
+        match ask_llm(&agent.http, &base_url, &model, &api_key, &goal, budget).await {
             Ok((p, ms)) => {
                 println!("[agent] model {model} responded in {ms} ms");
                 (p, ms)
@@ -208,29 +310,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
 
-    let now = mandatepay::mandates::unix_now();
-    let cap = mandate_cap_for(&proposal);
-    let intent: IntentResponse = http
-        .post(format!("{server}/v1/intents"))
-        .header("X-API-Key", &agent_key)
-        .json(&mandate_core::IntentMandate {
-            version: mandate_core::VERSION,
-            intent_id: String::new(),
-            principal_id: principal,
-            agent_pubkey: pubkey,
-            merchants: vec![proposal.merchant_id.clone()],
-            currency: mandate_core::CURRENCY.into(),
-            per_order_cap_minor: cap,
-            total_budget_minor: cap,
-            issued_at: now,
-            expires_at: now.checked_add(600).ok_or("invalid expiry")?,
-            nonce: mandatepay::mandates::try_new_token("nonce_", 16)?,
-        })
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let intent = agent.request(&proposal).await?;
     // Only display this capability on an interactive terminal, never in redirected logs.
     use std::io::{IsTerminal, Write};
     if std::io::stdout().is_terminal() {
@@ -242,9 +322,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let intent_hash = tokio::time::timeout(std::time::Duration::from_secs(600), async {
         loop {
-            let status: serde_json::Value = http
-                .get(format!("{server}/v1/intents/{}", intent.intent_id))
-                .header("X-API-Key", &agent_key)
+            let status: serde_json::Value = agent
+                .http
+                .get(format!("{}/v1/intents/{}", agent.server, intent.intent_id))
+                .header("X-API-Key", &agent.agent_key)
                 .send()
                 .await
                 .map_err(|_| "intent status unavailable")?
@@ -269,41 +350,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })
     .await??;
-    let cart = mandate_core::CartMandate {
-        version: mandate_core::VERSION,
-        intent_hash,
-        cart_id: mandatepay::mandates::try_new_token("cart_", 16)?,
-        merchant_id: proposal.merchant_id.clone(),
-        items: vec![mandate_core::CartItem {
-            sku: proposal.item.clone(),
-            name: proposal.item,
-            qty: 1,
-            unit_price_minor: proposal.amount_minor,
-        }],
-        currency: mandate_core::CURRENCY.into(),
-        total_minor: proposal.amount_minor,
-        created_at: mandatepay::mandates::unix_now(),
-        nonce: mandatepay::mandates::try_new_token("cart_nonce_", 16)?,
-    };
-    let signature = STANDARD.encode(key.sign(&mandate_core::cart_bytes(&cart)?).to_bytes());
-    let decision: CheckoutResponse = http
-        .post(format!("{server}/v1/checkout"))
-        .header("X-API-Key", &agent_key)
-        .json(&json!({"intent_id":intent.intent_id,"cart":cart,"cart_signature":signature}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
+    let decision = agent
+        .checkout(proposal, &intent.intent_id, intent_hash)
         .await?;
-
-    if decision.decision == "ALLOW"
-        && !decision
-            .order_id
-            .as_deref()
-            .is_some_and(mandatepay::gateway::valid_order_id)
-    {
-        return Err("invalid gateway order confirmation".into());
-    }
     println!("[agent] decision: {}", decision.decision);
     println!("[agent] reason: {}", decision.reason);
     println!("[agent] gateway: {}", decision.gateway);
